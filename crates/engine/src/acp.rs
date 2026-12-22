@@ -144,6 +144,7 @@ mod tests {
             instructions: "Be brief.".into(),
             model: None,
             tools: None,
+            long_cache: true,
             cwd: "/tmp".into(),
             scratch: "/tmp".into(),
         })

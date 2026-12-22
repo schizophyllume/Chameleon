@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chameleon</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="wizard.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="home" hidden>
+    <nav aria-label="Everyone here">
+      <div id="agents"></div>
+      <div id="nav-end"></div>
+    </nav>
+    <main>
+      <header>
+        <span id="header-face"></span>
+        <div>
+          <h1 id="name"></h1>
+          <p id="doing"></p>
+        </div>
+        <span id="header-buttons"></span>
+      </header>
+      <div id="banner" role="alert" hidden></div>
+      <div id="log"></div>
+      <form id="composer">
+        <ul id="files"></ul>
+        <textarea id="words" rows="1" aria-label="Your message"></textarea>
+      </form>
+    </main>
+    <aside id="side" aria-label="About them"></aside>
+  </div>
+  <div id="wizard" hidden></div>
+  <dialog id="settings" aria-label="Settings"></dialog>
+</body>
+</html>

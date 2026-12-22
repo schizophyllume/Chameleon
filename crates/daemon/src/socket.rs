@@ -1,7 +1,7 @@
 //! How clients reach the daemon: a Unix socket on Linux, a named pipe on Windows.
 //! Both only work for the user who started it.
 
-use crate::wire::Open;
+use crate::wire::{Open, Status};
 use chameleon_core::profile::Home;
 use serde::{Serialize, de::DeserializeOwned};
 use std::io;
@@ -46,6 +46,24 @@ pub async fn connect(home: &Home, open: &Open) -> io::Result<Connection> {
     let mut connection = Connection::new(Box::new(platform::connect(home).await?));
     connection.send(open).await?;
     Ok(connection)
+}
+
+/// How everyone's doing. None if the daemon isn't running.
+pub async fn status(home: &Home) -> io::Result<Option<Status>> {
+    use io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, NotFound};
+    let ask = async || connect(home, &Open::Status).await?.next().await;
+    match ask().await {
+        // The last two are from a daemon that was stopping when it was asked.
+        Err(error)
+            if matches!(
+                error.kind(),
+                NotFound | ConnectionRefused | ConnectionReset | BrokenPipe
+            ) =>
+        {
+            Ok(None)
+        }
+        result => result,
+    }
 }
 
 pub(crate) use platform::Listener;

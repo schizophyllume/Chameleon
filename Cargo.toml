@@ -1,8 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "app"]
+# The app needs WebKitGTK on Linux, so it's only built when asked for: cargo build -p chameleon-app
+default-members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# Still says where a crash happened, in a much smaller build folder.
+[profile.dev]
+debug = "line-tables-only"

@@ -2,8 +2,8 @@
 
 use crate::agent::{Agent, Command, Turn};
 use crate::socket::{Connection, Listener};
-use crate::tools;
 use crate::wire::{Do, Open, State, Status, Update};
+use crate::{models, tools};
 use chameleon_core::profile::Home;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -139,6 +139,10 @@ impl Daemon {
             },
             Open::Tools { agent } => {
                 tools::serve(self.agent(&agent)?, connection.reader, connection.writer).await
+            }
+            Open::Models { engine, key } => {
+                let found = models::list(&self.home, engine, key).await;
+                connection.send(&found.map_err(|error| error.to_string())).await
             }
             Open::Status => {
                 self.find_agents()?;

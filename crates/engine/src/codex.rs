@@ -175,7 +175,9 @@ impl Codex {
             }
             Some(START_THREAD) => {
                 self.thread = text(&message["result"]["thread"]["id"]);
-                Step::event(Event::Ready)
+                let model = message["result"]["model"].as_str();
+                let model = model.map(|model| Event::Model(model.into()));
+                Step { send: vec![], events: model.into_iter().chain([Event::Ready]).collect() }
             }
             _ => Step::default(),
         }
@@ -199,6 +201,7 @@ mod tests {
             instructions: "Be brief.".into(),
             model: None,
             tools: None,
+            long_cache: true,
             cwd: "/tmp".into(),
             scratch: "/tmp".into(),
         })
@@ -216,8 +219,9 @@ mod tests {
         assert_eq!(params["sandbox"], "read-only");
         assert_eq!(params["config"]["features.apps"], false);
         assert_eq!(params["config"]["mcp_servers"]["unity"]["enabled"], false);
-        let step = codex.receive(&json!({"id": 3, "result": {"thread": {"id": "t1"}}}));
-        assert_eq!(step.events, [Event::Ready]);
+        let step = codex
+            .receive(&json!({"id": 3, "result": {"thread": {"id": "t1"}, "model": "gpt-6-luna"}}));
+        assert_eq!(step.events, [Event::Model("gpt-6-luna".into()), Event::Ready]);
         assert_eq!(codex.prompt(&"hi".into()).send[0]["params"]["threadId"], "t1");
     }
 

@@ -1,5 +1,8 @@
 //! What the daemon and its clients say to each other: one JSON object per line.
 
+use chameleon_core::profile::{EngineSettings, ExactModel};
+use chameleon_core::usage::Tokens;
+use chameleon_engine::models::Model;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -11,6 +14,8 @@ pub enum Open {
     Chat { agent: String },
     /// Then it's MCP. An engine's way to the agent's tools.
     Tools { agent: String },
+    /// Gets one [`Models`]. The model in `engine` is ignored. Without a `key`, uses the saved one.
+    Models { engine: EngineSettings, key: Option<String> },
     /// Gets one [`Status`].
     Status,
     /// Stops the daemon. Gets nothing.
@@ -85,13 +90,18 @@ pub enum Update {
     },
 }
 
+/// Or why there's no list.
+pub type Models = Result<Vec<Model>, String>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub version: String,
     pub agents: Vec<AgentStatus>,
 }
 
+/// Anything an older daemon doesn't send gets its default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentStatus {
     pub id: String,
     pub state: State,
@@ -100,6 +110,10 @@ pub struct AgentStatus {
     /// The last thing that went wrong, until something goes right.
     pub problem: Option<String>,
     pub heartbeat: Option<HeartbeatStatus>,
+    /// The exact model, once an engine has said.
+    pub model: Option<ExactModel>,
+    /// Everything they've ever used.
+    pub tokens: Tokens,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

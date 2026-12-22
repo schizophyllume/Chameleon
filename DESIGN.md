@@ -1,8 +1,8 @@
-# Chameleon design (draft 5, 21 Dec 2026)
+# Chameleon design (draft 7, 21 Dec 2026)
 
 A public, open agent harness. Bare bones by default, does the basics well, and is easy to add anything to.
 
-Status: build steps 1 to 3 work in the terminal; see the [README](README.md). Items marked **(proposed)** haven't been agreed yet.
+Status: build steps 1 to 3 work, and most of 4; see the [README](README.md). Anything marked *planned* doesn't exist yet. Items marked **(proposed)** haven't been agreed yet.
 
 ## Goals
 1. Bare minimum by default. Anything not everyone needs is an add-on.
@@ -107,7 +107,7 @@ at_most_every = "10m"   # events in between arrive together
 - A source that stops working says so in the GUI.
 
 ## Linux and Windows
-Both are supported from the first release, and automatic builds test both from the start.
+Both are supported from the first release. Automatic builds that test both are *planned*; until then only Linux has been tried.
 - **Secrets:** Secret Service on Linux, Credential Manager on Windows.
 - **Shell tool:** bash on Linux. Windows needs a choice between PowerShell and Git Bash; check what each engine expects.
 - **Background daemon:** always runs as the user, because it needs their keyring and logins.
@@ -118,16 +118,17 @@ Both are supported from the first release, and automatic builds test both from t
 ## Profiles
 ```
 ~/chameleon/
-  config.toml
-  themes/  panels/  addons/
+  config.toml        the user's own words for "agent"
+  theme.toml         how the window looks
+  panels/  addons/   planned
   profiles/<agent>/
     profile.toml     engine, model, permissions, enabled add-ons
     SOUL.md          who they are
     memory/          MEMORY.md (always loaded) + archive/ (searched when needed)
-    skills/
     keepsakes/       optional
-    transcripts/     optional
-    logs/
+    transcripts/     on unless turned off
+    usage.json       lifetime tokens
+    skills/  logs/   planned
 ```
 Secrets live in the system keyring, never in a profile. pi keeps its own login file, which must also stay outside profiles.
 
@@ -139,16 +140,20 @@ A place for things the agent wants to hold on to: pictures, moments, letters.
 - The GUI shows it as a scrapbook. **(proposed)**
 
 ### Setup steps
-1. Name, picture, personality (or start blank), and what they should call the user
-2. How to connect, and which model
-3. Memory: simple file, file + archive, or none
-4. Save transcripts?
-5. Give them a keepsakes folder?
-6. What they can touch: folders, shell, ask first or not
-7. Heartbeat: how often and what it says, or off
-8. Add-ons (skippable)
+In the window it's a wizard with one question per page. The choices that shape an agent most come first.
+1. The look (first time only)
+2. Memory: notes and an archive, just notes, or none. A full record of every chat (on by default) and a keepsakes folder are ticks on the same page.
+3. What they run on, and the address or key if it needs one
+4. Which model, from the engine's own list. Typing a name is only for models that aren't listed.
+5. What they can touch: folders, shell, ask first or not
+6. Name, picture, and what they call the user
+7. Personality, or blank
+8. Heartbeat: how often and what it says, or off
+9. A page with every answer, where each one can be changed
 
-Only 1 and 2 are required. Everything can be changed later.
+Only a name and something to run on are required. The model, heartbeat, cache time, permissions and personality can be changed later in the window, and everything else in `profile.toml`.
+
+*Planned:* add-ons as a page here, more memory presets, and a helper that works out a memory setup with the user instead of them picking one.
 
 ## Add-ons
 An add-on is a folder with an `addon.toml` that says what it adds and which permissions it wants. It can contain any of:
@@ -159,12 +164,15 @@ An add-on is a folder with an `addon.toml` that says what it adds and which perm
 
 Connectors run as separate programs, so one crashing can't take down an agent.
 
-**The builder skill** ships with Chameleon. When you need something that doesn't exist, you open it and your agent helps make the add-on: it asks what you want, starts from a template, tests it, and shows you the code and permissions before turning it on.
+**The builder skill** *(planned)* ships with Chameleon. When you need something that doesn't exist, you open it and your agent helps make the add-on: it asks what you want, starts from a template, tests it, and shows you the code and permissions before turning it on. It can also start from another open-source project: point it at one and say "I want this from that". It checks the licence first.
 
 ## GUI (Tauri: Rust behind, web UI in front)
-- **Theme:** one file with colours, corner radius, fonts and spacing.
-- **Panels:** config files. A button can run a command, send a prompt or open a skill.
-- **Monitors:** status, model, context size, cache hits, last error, next heartbeat. Shown where the engine reports them.
+- **Theme:** one file with colours, corner radius, fonts and text size.
+- **Settings menu:** the look, starting at login, and the user's own word for "agent", used in the window and the terminal.
+- **Panels** *(planned)*: config files. A button can run a command, send a prompt or open a skill.
+- **Programs panel** *(planned)*: programs the user picks, such as a game client an agent plays through, each with on, off and whether it's really running.
+- **Monitors:** status, model, context size, cache hits, lifetime tokens, last error, next heartbeat. Shown where the engine reports them. Any setting shown there can be changed there.
+- **Cache time:** 1 hour by default, or 5 minutes. Works with Claude Code and API providers that support it. Codex, Antigravity and local servers decide for themselves, and the monitor says so.
 - Agents keep running when the window is closed.
 
 ## Repo
@@ -174,12 +182,9 @@ crates/
   cli/        the `chameleon` command: setup and chat in the terminal
   engine/     shared engine interface, with one translator per engine
   daemon/     keeps agents running, heartbeats, event rules
-  addons/     loads add-ons, checks permissions
-app/          GUI
-addons/       official add-ons (discord/ first)
-skills/       shipped skills (addon-builder/)
-docs/
+app/          GUI: src/ is the window's Rust side, ui/ is the page
 ```
+*Planned:* `crates/addons/` (loads add-ons, checks permissions), `addons/` (official ones, `discord/` first) and `skills/` (shipped ones, `addon-builder/`).
 
 ## Lessons from Hermes
 - Match chats by ID, never by nickname or channel name.
@@ -194,7 +199,7 @@ docs/
 1. **Engine test:** done on Linux with Claude Code, Codex and pi. Still to try: Antigravity, API keys and Windows.
 2. **Profiles + setup**, including memory, transcripts and keepsakes: done in the terminal. Setup doesn't ask about add-ons until those exist.
 3. **Daemon + access:** done on Linux with Claude Code and Codex. Agents keep running, have heartbeats, and only touch what the user allowed (folders, shell, ask first or not). Still to try on real systems: OpenRC, dinit, runit, desktop autostart and Windows.
-4. **GUI:** chat, themes, panels, monitors
+4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, and a side panel where an agent's settings can be changed. Still to do: the programs panel, custom panels and buttons, links in messages, and trying it on Windows.
 5. **Add-ons + the builder skill**, including events that wake an agent
 6. **Discord**, the first real test of the add-on system
 7. **Public release**

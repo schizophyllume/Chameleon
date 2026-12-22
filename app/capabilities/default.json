@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "What the window may do besides Chameleon's own commands",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

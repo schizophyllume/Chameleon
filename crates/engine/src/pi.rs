@@ -86,7 +86,7 @@ pub fn launch(agent: &Agent, source: &Source) -> io::Result<Launch> {
 
     let mut env = vec![
         ("PI_CODING_AGENT_DIR".into(), agent_dir.display().to_string()),
-        ("PI_CACHE_RETENTION".into(), "long".into()),
+        ("PI_CACHE_RETENTION".into(), if agent.long_cache { "long" } else { "short" }.into()),
     ];
     env.extend(key.map(|key| (KEY.into(), key.into())));
     Ok(Launch {
@@ -210,6 +210,7 @@ mod tests {
             instructions: String::new(),
             model: Some("m".into()),
             tools: None,
+            long_cache: true,
             cwd: dir.clone(),
             scratch: dir.clone(),
         };

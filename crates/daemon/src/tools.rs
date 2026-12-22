@@ -340,7 +340,7 @@ mod tests {
     use super::*;
     use crate::wire::Update;
     use chameleon_core::access::Access;
-    use chameleon_core::profile::{EngineSettings, Home, MemoryStyle, NewAgent, Settings};
+    use chameleon_core::profile::{Cache, EngineSettings, Home, MemoryStyle, NewAgent, Settings};
     use std::fs;
 
     fn agent(folder: &Path, access: Access) -> Arc<Agent> {
@@ -351,6 +351,7 @@ mod tests {
             memory: MemoryStyle::Archive,
             transcripts: false,
             keepsakes: true,
+            cache: Cache::Long,
             engine: EngineSettings::Claude { model: None },
             access,
             heartbeat: None,

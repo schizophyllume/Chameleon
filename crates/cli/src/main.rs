@@ -2,8 +2,9 @@ mod chat;
 mod service;
 mod setup;
 
+use chameleon_core::config::{Config, Words};
 use chameleon_core::profile::Home;
-use chameleon_daemon::wire::{AgentStatus, Open, State, Status};
+use chameleon_daemon::wire::{AgentStatus, Open, State};
 use chameleon_daemon::{Connection, connect};
 use std::error::Error;
 use std::process::ExitCode;
@@ -36,7 +37,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            let words = Home::find().map(|home| words(&home)).unwrap_or_default();
+            eprintln!("error: {}", words.apply(&error.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -72,13 +74,18 @@ async fn run() -> Result<()> {
         ["stop"] => stop(&Home::find()?).await,
         ["service", "install"] => service::install(&Home::find()?),
         ["service", "remove"] => service::remove(),
+        // For the window.
+        ["service", "status"] => {
+            println!("{}", if service::installed(&Home::find()?) { "on" } else { "off" });
+            Ok(())
+        }
         // The rest are for Chameleon itself.
         ["daemon"] => Ok(chameleon_daemon::run(Home::find()?).await?),
         ["daemon", home] => Ok(chameleon_daemon::run(Home::at(home)).await?),
         ["start", home] => ensure_running(&Home::at(home)).await.map(drop),
         ["tools", home, agent] => tools(&Home::at(home), agent).await,
         [] | ["help" | "--help" | "-h"] => {
-            print!("{HELP}");
+            print!("{}", words(&Home::find()?).apply(HELP));
             Ok(())
         }
         _ => Err(format!("didn't understand that\n\n{HELP}").into()),
@@ -97,14 +104,15 @@ async fn tools(home: &Home, agent: &str) -> Result<()> {
     Ok(())
 }
 
-/// Asks the daemon how things are. None if it isn't running.
-async fn ask_status(home: &Home) -> Option<Status> {
-    connect(home, &Open::Status).await.ok()?.next().await.ok()?
+/// What the user calls agents. A mistake in the file is reported by the window, and isn't worth
+/// stopping for here.
+pub fn words(home: &Home) -> Words {
+    Config::load(home).unwrap_or_default().words
 }
 
 /// Starts the daemon if it isn't running.
 pub async fn ensure_running(home: &Home) -> Result<()> {
-    if let Some(status) = ask_status(home).await {
+    if let Some(status) = chameleon_daemon::status(home).await? {
         if status.version != env!("CARGO_PKG_VERSION") {
             println!("[an older Chameleon is still running; to update it: chameleon stop]");
         }
@@ -114,7 +122,7 @@ pub async fn ensure_running(home: &Home) -> Result<()> {
     service::start(home)?;
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if ask_status(home).await.is_some() {
+        if matches!(chameleon_daemon::status(home).await, Ok(Some(_))) {
             return Ok(());
         }
     }
@@ -123,15 +131,17 @@ pub async fn ensure_running(home: &Home) -> Result<()> {
 }
 
 async fn stop(home: &Home) -> Result<()> {
+    // An answer this version can't read still means it's running.
+    let stopped = async || matches!(chameleon_daemon::status(home).await, Ok(None));
     if !service::stop(home)? {
-        if ask_status(home).await.is_none() {
+        if stopped().await {
             println!("Chameleon isn't running.");
             return Ok(());
         }
         connect(home, &Open::Stop).await?;
     }
     for _ in 0..120 {
-        if ask_status(home).await.is_none() {
+        if stopped().await {
             println!("Chameleon has stopped.");
             return Ok(());
         }
@@ -141,7 +151,7 @@ async fn stop(home: &Home) -> Result<()> {
 }
 
 async fn status(home: &Home) -> Result<()> {
-    let status = ask_status(home).await;
+    let status = chameleon_daemon::status(home).await?;
     if status.is_none() {
         println!(
             "Chameleon isn't running, so heartbeats are off. Start it with: chameleon start\n"
@@ -150,7 +160,7 @@ async fn status(home: &Home) -> Result<()> {
     let running = status.map(|status| status.agents).unwrap_or_default();
     let ids = home.agents()?;
     if ids.is_empty() {
-        println!("No agents yet. Make one with: chameleon new");
+        println!("{}", words(home).apply("No agents yet. Make one with: chameleon new"));
     }
     for id in ids {
         let name = match home.open(&id) {

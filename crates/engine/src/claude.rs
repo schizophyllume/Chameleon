@@ -42,7 +42,13 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
     Ok(Launch {
         program: "claude".into(),
         args,
-        env: vec![("MCP_TOOL_TIMEOUT".into(), (TOOL_SECONDS * 1000).to_string())],
+        env: vec![
+            ("MCP_TOOL_TIMEOUT".into(), (TOOL_SECONDS * 1000).to_string()),
+            (
+                "CLAUDE_CODE_PROMPT_CACHE_TTL".into(),
+                if agent.long_cache { "1h" } else { "5m" }.into(),
+            ),
+        ],
         cwd: agent.cwd.clone(),
         ..Launch::default()
     })
@@ -88,6 +94,10 @@ impl Protocol for Claude {
                 }
                 Step::default()
             }
+            Some("system") if message["subtype"] == "init" => match message["model"].as_str() {
+                Some(model) => Step::event(Event::Model(model.into())),
+                None => Step::default(),
+            },
             Some("system") if message["subtype"] == "api_retry" => {
                 Step::event(Event::Notice("Claude Code hit an error and is trying again".into()))
             }
@@ -126,6 +136,8 @@ mod tests {
     #[test]
     fn reads_a_reply() {
         let mut claude = Claude;
+        let init = json!({"type": "system", "subtype": "init", "model": "claude-haiku-5-5"});
+        assert_eq!(claude.receive(&init).events, [Event::Model("claude-haiku-5-5".into())]);
         let delta = json!({"type": "stream_event", "parent_tool_use_id": null, "event":
             {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hello"}}});
         assert_eq!(claude.receive(&delta).events, [Event::Text("hello".into())]);

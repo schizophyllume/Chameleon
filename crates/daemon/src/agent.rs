@@ -3,7 +3,8 @@
 use crate::wire::{AgentStatus, HeartbeatStatus, State, Update};
 use crate::{now, shell};
 use chameleon_core::heartbeat::Beat;
-use chameleon_core::profile::{Chat, Home, Profile};
+use chameleon_core::profile::{Chat, EngineSettings, ExactModel, Home, Profile};
+use chameleon_core::usage::Tokens;
 use chameleon_engine::{Event, Image, Launch, Message, Session, ToolServer, Usage};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -59,8 +60,13 @@ impl Agent {
     /// Starts an agent's task. `program` is Chameleon itself, which engines run for tools.
     pub fn start(home: Home, id: String, program: PathBuf) -> Arc<Agent> {
         let (commands, receiver) = mpsc::unbounded_channel();
+        // A damaged count is reported when there's something to add to it.
+        let tokens = home.open(&id).and_then(|profile| Tokens::load(&profile.folder, now()));
+        let tokens = tokens.unwrap_or_default();
+        let model = ExactModel::load(&home.run().join(&id));
+        let status = AgentStatus { id: id.clone(), tokens, model, ..AgentStatus::default() };
         let agent = Arc::new(Agent {
-            status: Mutex::new(AgentStatus { id: id.clone(), ..AgentStatus::default() }),
+            status: Mutex::new(status),
             id,
             home,
             commands,
@@ -196,6 +202,8 @@ struct Live {
     chat: Chat,
     name: String,
     user: String,
+    /// The settings this engine started with, which can change while it runs.
+    engine: EngineSettings,
     ready: bool,
 }
 
@@ -203,6 +211,8 @@ struct Current {
     turn: Turn,
     said: String,
     stopping: Option<Instant>,
+    /// The latest count for this turn. An engine can send several, each replacing the last.
+    usage: Usage,
 }
 
 impl Life {
@@ -239,6 +249,7 @@ impl Life {
                 }
                 self.prompt();
             }
+            Event::Model(name) => self.model(name),
             Event::Text(text) => {
                 if let Some(current) = &mut self.current {
                     current.said.push_str(&text);
@@ -256,7 +267,10 @@ impl Life {
                 self.agent.update(Update::Tool { name });
             }
             Event::Notice(text) => self.agent.update(Update::Note { text }),
-            Event::Usage(Usage { input, cached, output }) => {
+            Event::Usage(usage @ Usage { input, cached, output }) => {
+                if let Some(current) = &mut self.current {
+                    current.usage = usage;
+                }
                 self.agent.update(Update::Usage { input, cached, output });
             }
             Event::Done => self.finish(None),
@@ -293,7 +307,12 @@ impl Life {
                 text: turn.text.clone(),
             });
             self.agent.status.lock().unwrap().state = State::Replying;
-            self.current = Some(Current { turn, said: String::new(), stopping: None });
+            self.current = Some(Current {
+                turn,
+                said: String::new(),
+                stopping: None,
+                usage: Usage::default(),
+            });
             if self.live.is_none() {
                 match wake(self.agent.clone(), self.program.clone()).await {
                     Ok(live) => self.live = Some(live),
@@ -350,6 +369,7 @@ impl Life {
         if let Some(problem) = &problem {
             self.record("problem", problem, &[]);
         }
+        self.count(current.usage);
         let was_asked = current.stopping.is_some();
         if current.turn.heartbeat {
             self.beat_ended(problem.clone());
@@ -361,6 +381,38 @@ impl Life {
         }
         drop(status);
         self.agent.update(Update::Finished { id: current.turn.id, problem });
+    }
+
+    fn model(&self, name: String) {
+        let Some(live) = &self.live else { return };
+        let model = Some(ExactModel { engine: live.engine.clone(), name });
+        let mut status = self.agent.status.lock().unwrap();
+        if status.model == model {
+            return;
+        }
+        status.model = model.clone();
+        drop(status);
+        let run = self.agent.home.run().join(&self.agent.id);
+        if let Some(Err(error)) = model.map(|model| model.save(&run)) {
+            self.agent.warn(&format!("couldn't save which model this is: {error}"));
+        }
+    }
+
+    /// Adds a turn to their lifetime total.
+    fn count(&self, usage: Usage) {
+        if usage == Usage::default() {
+            return;
+        }
+        let counted = self.agent.profile().and_then(|profile| {
+            let mut tokens = Tokens::load(&profile.folder, now())?;
+            tokens.add(usage.input, usage.cached, usage.output);
+            tokens.save(&profile.folder)?;
+            Ok(tokens)
+        });
+        match counted {
+            Ok(tokens) => self.agent.status.lock().unwrap().tokens = tokens,
+            Err(error) => self.agent.warn(&format!("couldn't count these tokens: {error}")),
+        }
     }
 
     fn stop(&mut self) {
@@ -400,8 +452,9 @@ impl Life {
                 "the engine wouldn't stop, so it was closed. The next message starts a new chat";
             self.agent.warn(text);
             self.agent.update(Update::Note { text: text.into() });
-            self.end();
+            // First, while the transcript is still open.
             self.finish(None);
+            self.end();
         }
         if self.looked.is_none_or(|looked| looked.elapsed() >= LOOK_AT_HEARTBEAT) {
             self.looked = Some(Instant::now());
@@ -490,7 +543,8 @@ async fn wake(agent: Arc<Agent>, program: PathBuf) -> io::Result<Live> {
     let (profile, chat, launch, protocol) = prepared?;
     let session = Session::start(launch, protocol).await?;
     let user = profile.settings.user.unwrap_or_else(|| "you".into());
-    Ok(Live { session, chat, name: profile.settings.name, user, ready: false })
+    let (name, engine) = (profile.settings.name, profile.settings.engine);
+    Ok(Live { session, chat, name, user, engine, ready: false })
 }
 
 async fn next(live: &mut Option<Live>) -> Event {
@@ -501,7 +555,7 @@ async fn next(live: &mut Option<Live>) -> Event {
 }
 
 /// Prefers the pi in Chameleon's own folder.
-fn find_pi(home: &Home, launch: &mut Launch) -> io::Result<()> {
+pub fn find_pi(home: &Home, launch: &mut Launch) -> io::Result<()> {
     if launch.program != "pi" {
         return Ok(());
     }

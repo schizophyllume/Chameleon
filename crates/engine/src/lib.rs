@@ -7,6 +7,7 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod models;
 pub mod pi;
 mod session;
 
@@ -21,6 +22,8 @@ pub use session::Session;
 pub enum Event {
     /// The engine can take a message.
     Ready,
+    /// The exact model in use. The user may have asked for "haiku", or for nothing.
+    Model(String),
     /// A piece of the reply.
     Text(String),
     /// The agent started using a tool.
@@ -123,6 +126,8 @@ pub struct Agent {
     pub model: Option<String>,
     /// A program that gives the agent tools over MCP. Agents have no other tools yet.
     pub tools: Option<ToolServer>,
+    /// Keep the prompt cache for an hour or more, where the engine lets us choose.
+    pub long_cache: bool,
     /// The folder the engine runs in.
     pub cwd: PathBuf,
     /// Where to put files the engine's program needs. Overwritten every time.

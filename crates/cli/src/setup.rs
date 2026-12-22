@@ -1,16 +1,19 @@
 //! Setup for a new agent, in the terminal. The work itself is in `chameleon-core`.
 
-use crate::{Result, service};
+use crate::{Result, service, words};
 use chameleon_core::access::Access;
 use chameleon_core::heartbeat::{Every, Heartbeat};
-use chameleon_core::profile::{EngineSettings, Home, MemoryStyle, NewAgent, Settings};
+use chameleon_core::profile::{
+    Cache, EngineSettings, Home, MemoryStyle, NewAgent, Settings, picture_type,
+};
 use chameleon_core::secrets;
 use chameleon_engine::pi::is_claude_plan_login;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 pub fn run(home: &Home) -> Result<()> {
-    println!("Let's make a new agent. Press Enter to take the answer in [brackets].");
+    println!("{}", words(home).apply("Let's make a new agent."));
+    println!("Press Enter to take the answer in [brackets].");
     println!("Everything can be changed later.\n");
 
     let name = loop {
@@ -26,10 +29,11 @@ pub fn run(home: &Home) -> Result<()> {
             break None;
         }
         let path = file_path(&path);
-        if path.is_file() {
-            break Some(path);
+        match picture_type(&path) {
+            Err(error) => println!("  {error}"),
+            Ok(_) if path.is_file() => break Some(path),
+            Ok(_) => println!("  there's no file at {}", path.display()),
         }
-        println!("  there's no file at {}", path.display());
     };
     println!("\nWho are they? Write as much as you like, then an empty line to finish.");
     println!("(Leave it empty to start blank.)");
@@ -71,8 +75,17 @@ pub fn run(home: &Home) -> Result<()> {
     if let (Some(name), Some(key)) = (engine.key_name(), key) {
         secrets::set(name, &key)?;
     }
-    let settings =
-        Settings { name, user, memory, transcripts, keepsakes, engine, access, heartbeat };
+    let settings = Settings {
+        name,
+        user,
+        memory,
+        transcripts,
+        keepsakes,
+        cache: Cache::default(),
+        engine,
+        access,
+        heartbeat,
+    };
     let profile = home.create(NewAgent { settings, soul, picture })?;
     println!("\n{} is ready, in {}", profile.settings.name, profile.folder.display());
     if profile.settings.heartbeat.is_some() {

@@ -27,6 +27,10 @@ pub fn start(home: &Home) -> Result<()> {
     }
 }
 
+pub fn installed(home: &Home) -> bool {
+    platform::installed(home).is_some()
+}
+
 /// Starts Chameleon in the background, apart from this terminal.
 fn launch(home: &Home) -> Result<()> {
     let path = home.run().join("daemon.log");

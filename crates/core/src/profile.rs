@@ -119,10 +119,38 @@ pub struct Settings {
     pub memory: MemoryStyle,
     pub transcripts: bool,
     pub keepsakes: bool,
+    /// How long the model's provider remembers what's already been said.
+    #[serde(default)]
+    pub cache: Cache,
     pub engine: EngineSettings,
     #[serde(default)]
     pub access: Access,
     pub heartbeat: Option<Heartbeat>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Cache {
+    #[serde(rename = "5m")]
+    Short,
+    #[default]
+    #[serde(rename = "1h")]
+    Long,
+}
+
+/// A change to one setting of an agent that already exists.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "set", content = "to", rename_all = "snake_case")]
+pub enum Setting {
+    /// None turns it off.
+    Heartbeat(Option<Heartbeat>),
+    Cache(Cache),
+    /// None is the engine's default.
+    Model(Option<String>),
+    Access(Access),
+    /// What they call the user.
+    User(Option<String>),
+    /// Who they are, in `SOUL.md`.
+    Soul(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -158,6 +186,17 @@ pub enum EngineSettings {
 }
 
 impl EngineSettings {
+    /// Its `kind` in `profile.toml`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EngineSettings::Claude { .. } => "claude",
+            EngineSettings::Codex { .. } => "codex",
+            EngineSettings::Antigravity {} => "antigravity",
+            EngineSettings::Provider { .. } => "provider",
+            EngineSettings::Endpoint { .. } => "endpoint",
+        }
+    }
+
     /// What the engine's key is saved under in the system keyring. Agents share keys.
     pub fn key_name(&self) -> Option<&str> {
         match self {
@@ -165,6 +204,16 @@ impl EngineSettings {
             EngineSettings::Endpoint { url, .. } => Some(url),
             _ => None,
         }
+    }
+
+    /// Whether `cache` does anything. The other engines decide for themselves.
+    pub fn has_cache_setting(&self) -> bool {
+        matches!(self, EngineSettings::Claude { .. } | EngineSettings::Provider { .. })
+    }
+
+    /// Whether the model can be chosen here.
+    pub fn has_model_setting(&self) -> bool {
+        !matches!(self, EngineSettings::Antigravity {})
     }
 
     fn model(&self) -> Option<&String> {
@@ -194,6 +243,25 @@ impl EngineSettings {
     }
 }
 
+/// The exact model an engine last said it was running. Saved, so it's known while they rest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExactModel {
+    /// The settings it was for. With any others, it says nothing.
+    pub engine: EngineSettings,
+    pub name: String,
+}
+
+impl ExactModel {
+    /// None if it isn't known. It's only for show, so a damaged file isn't a problem.
+    pub fn load(run: &Path) -> Option<ExactModel> {
+        serde_json::from_str(&files::read(&run.join("model.json")).ok()?).ok()
+    }
+
+    pub fn save(&self, run: &Path) -> io::Result<()> {
+        files::write(&run.join("model.json"), &serde_json::to_string(self)?)
+    }
+}
+
 /// The answers from setup.
 #[derive(Debug, Clone)]
 pub struct NewAgent {
@@ -210,9 +278,7 @@ impl NewAgent {
         fs::write(folder.join("profile.toml"), settings)?;
         fs::write(folder.join("SOUL.md"), format!("{}\n", self.soul.trim()))?;
         if let Some(picture) = &self.picture {
-            let mut name = PathBuf::from("picture");
-            name.set_extension(picture.extension().unwrap_or_default());
-            fs::copy(picture, folder.join(name))?;
+            fs::copy(picture, folder.join(format!("picture.{}", picture_type(picture)?)))?;
         }
         if self.settings.memory != MemoryStyle::None {
             fs::create_dir(folder.join("memory"))?;
@@ -231,6 +297,18 @@ impl NewAgent {
     }
 }
 
+/// The kind of picture a file is, from its name. Only kinds the window can show.
+pub fn picture_type(file: &Path) -> io::Result<&'static str> {
+    let extension = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    match extension.as_str() {
+        "png" => Ok("png"),
+        "jpg" | "jpeg" => Ok("jpeg"),
+        "webp" => Ok("webp"),
+        "gif" => Ok("gif"),
+        _ => Err(invalid("a picture has to be a png, jpg, webp or gif")),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub folder: PathBuf,
@@ -246,8 +324,63 @@ impl Profile {
         Ok(Profile { folder, settings })
     }
 
+    /// Changes one setting in `profile.toml` and leaves the rest of the file, with any comments,
+    /// as the user wrote it. A new model or cache time starts with the agent's next chat.
+    pub fn change(&mut self, setting: Setting) -> io::Result<()> {
+        let path = self.folder.join("profile.toml");
+        let mut file: toml_edit::DocumentMut =
+            fs::read_to_string(&path)?.parse().map_err(io::Error::other)?;
+        match setting {
+            Setting::Heartbeat(None) => {
+                file.remove("heartbeat");
+            }
+            Setting::Heartbeat(Some(Heartbeat { every, message })) => {
+                file["heartbeat"]["every"] = toml_edit::value(String::from(every));
+                file["heartbeat"]["message"] = toml_edit::value(message);
+                // Otherwise a new one is written on a single line.
+                if let Some(inline) = file["heartbeat"].as_inline_table() {
+                    file["heartbeat"] = toml_edit::Item::Table(inline.clone().into_table());
+                }
+            }
+            Setting::Cache(cache) => {
+                file["cache"] = toml_edit::value(match cache {
+                    Cache::Short => "5m",
+                    Cache::Long => "1h",
+                });
+            }
+            Setting::Access(Access { folders, shell, ask }) => {
+                let folders = folders.iter().map(|folder| folder.display().to_string());
+                file["access"]["folders"] = toml_edit::value(toml_edit::Array::from_iter(folders));
+                file["access"]["shell"] = toml_edit::value(shell);
+                file["access"]["ask"] = toml_edit::value(ask);
+            }
+            Setting::User(Some(user)) => file["user"] = toml_edit::value(user),
+            Setting::User(None) => {
+                file.remove("user");
+            }
+            Setting::Soul(soul) => {
+                return files::write(&self.folder.join("SOUL.md"), &format!("{}\n", soul.trim()));
+            }
+            Setting::Model(Some(model)) => file["engine"]["model"] = toml_edit::value(model),
+            Setting::Model(None) => {
+                file["engine"].as_table_like_mut().map(|engine| engine.remove("model"));
+            }
+        }
+        let text = file.to_string();
+        // Checked before it's saved, so a bad change can't break the agent.
+        self.settings = toml::from_str(&text).map_err(|error| invalid(error.message()))?;
+        files::write(&path, &text)
+    }
+
     pub fn soul(&self) -> io::Result<String> {
         files::read(&self.folder.join("SOUL.md"))
+    }
+
+    pub fn picture(&self) -> io::Result<Option<PathBuf>> {
+        let mut files = files::list(&self.folder)?.into_iter().map(|name| self.folder.join(name));
+        Ok(files.find(|file| {
+            file.file_stem() == Some("picture".as_ref()) && picture_type(file).is_ok()
+        }))
     }
 
     pub fn memory(&self) -> Option<Memory> {
@@ -287,6 +420,7 @@ impl Profile {
             instructions: instructions::write(self)?,
             model: self.settings.engine.model().cloned(),
             tools: self.has_tools().then_some(tools),
+            long_cache: self.settings.cache == Cache::Long,
             cwd,
             scratch: run,
         };
@@ -336,6 +470,7 @@ pub(crate) mod tests {
                 memory: MemoryStyle::Archive,
                 transcripts: true,
                 keepsakes: true,
+                cache: Cache::Long,
                 engine: EngineSettings::Claude { model: None },
                 access: Access::default(),
                 heartbeat: None,
@@ -350,6 +485,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn changes_one_setting_and_leaves_the_rest_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        let mut moth = home.create(agent("Moth")).unwrap();
+        let path = moth.folder.join("profile.toml");
+        let old = fs::read_to_string(&path).unwrap().replace("cache = \"1h\"\n", "");
+        fs::write(&path, format!("# my moth\n{old}")).unwrap();
+        assert_eq!(home.open("moth").unwrap().settings.cache, Cache::Long, "the default");
+
+        let beat = Heartbeat {
+            every: "2h".to_string().try_into().unwrap(),
+            message: "say \"hi\"\nor rest".into(),
+        };
+        moth.change(Setting::Heartbeat(Some(beat.clone()))).unwrap();
+        moth.change(Setting::Cache(Cache::Short)).unwrap();
+        moth.change(Setting::Model(Some("haiku".into()))).unwrap();
+        let access = Access { folders: vec!["/home/a b".into()], shell: true, ask: false };
+        moth.change(Setting::Access(access.clone())).unwrap();
+        moth.change(Setting::User(Some("Bee".into()))).unwrap();
+        moth.change(Setting::Soul("A loud moth.".into())).unwrap();
+        assert_eq!(moth.soul().unwrap(), "A loud moth.\n");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# my moth\n") && text.contains("[heartbeat]\n"), "{text}");
+        let read = home.open("moth").unwrap().settings;
+        assert_eq!(read, moth.settings);
+        assert_eq!((read.heartbeat, read.cache), (Some(beat), Cache::Short));
+        assert_eq!((read.access, read.user), (access, Some("Bee".into())));
+        assert_eq!(read.engine, EngineSettings::Claude { model: Some("haiku".into()) });
+
+        moth.change(Setting::Heartbeat(None)).unwrap();
+        moth.change(Setting::Model(None)).unwrap();
+        let read = home.open("moth").unwrap().settings;
+        assert_eq!((read.heartbeat, read.engine), (None, EngineSettings::Claude { model: None }));
+    }
+
+    #[test]
+    fn a_change_that_would_break_an_agent_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        let mut new = agent("Moth");
+        let provider = EngineSettings::Provider { provider: "p".into(), model: "m".into() };
+        new.settings.engine = provider.clone();
+        let mut moth = home.create(new).unwrap();
+        assert!(moth.change(Setting::Model(None)).is_err(), "a provider needs a model");
+        assert_eq!(moth.settings.engine, provider);
+        assert_eq!(home.open("moth").unwrap().settings.engine, provider);
+    }
+
+    #[test]
     fn makes_and_finds_an_agent() {
         let folder = tempfile::tempdir().unwrap();
         let home = Home::at(folder.path().join("chameleon"));
@@ -360,6 +544,21 @@ pub(crate) mod tests {
         assert_eq!(home.open("little moth").unwrap().settings, agent("Little Moth").settings);
         assert!(home.create(agent("little-moth")).is_err(), "never overwrites an agent");
         assert!(home.open("..").is_err());
+    }
+
+    #[test]
+    fn finds_their_picture_whatever_the_file_was_called() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        assert_eq!(home.create(agent("Newt")).unwrap().picture().unwrap(), None);
+        let mut new = agent("Moth");
+        new.picture = Some(folder.path().join("Me.svg"));
+        assert!(home.create(new.clone()).is_err(), "the window can't show it");
+        let photo = folder.path().join("Me.JPG");
+        fs::write(&photo, "jpg").unwrap();
+        new.picture = Some(photo);
+        let moth = home.create(new).unwrap();
+        assert_eq!(moth.picture().unwrap(), Some(moth.folder.join("picture.jpeg")));
     }
 
     #[test]
