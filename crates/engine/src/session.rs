@@ -1,4 +1,4 @@
-use crate::{Event, Launch, Protocol, Step};
+use crate::{Event, Launch, Message, Protocol, Step};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io;
@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 const STDERR_LINES_KEPT: usize = 20;
@@ -14,7 +14,7 @@ const STDERR_LINES_KEPT: usize = 20;
 /// A running engine.
 pub struct Session {
     child: Child,
-    stdin: ChildStdin,
+    outgoing: mpsc::UnboundedSender<Vec<u8>>,
     lines: mpsc::Receiver<Vec<u8>>,
     stderr: Arc<Mutex<VecDeque<String>>>,
     protocol: Box<dyn Protocol>,
@@ -25,10 +25,7 @@ impl Session {
     pub async fn start(launch: Launch, mut protocol: Box<dyn Protocol>) -> io::Result<Self> {
         // `which` also finds the .cmd files npm makes on Windows.
         let program = which::which(&launch.program).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("{} isn't installed", launch.program),
-            )
+            io::Error::new(io::ErrorKind::NotFound, format!("{} isn't installed", launch.program))
         })?;
         let mut command = Command::new(program);
         command
@@ -43,7 +40,7 @@ impl Session {
             command.env_remove(name);
         }
         let mut child = command.spawn()?;
-        let stdin = child.stdin.take().expect("stdin is piped");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr_pipe = child.stderr.take().expect("stderr is piped");
 
@@ -78,22 +75,32 @@ impl Session {
             }
         });
 
+        // Its own task, so dropping `next` early can't leave half a message.
+        let (outgoing, mut messages) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                // If the engine died, `next` says why once its output ends.
+                if stdin.write_all(&message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let first = protocol.start();
-        let mut session = Session {
-            child,
-            stdin,
-            lines,
-            stderr,
-            protocol,
-            pending: VecDeque::new(),
-        };
-        session.apply(first).await;
+        let mut session =
+            Session { child, outgoing, lines, stderr, protocol, pending: VecDeque::new() };
+        session.apply(first);
         Ok(session)
     }
 
-    pub async fn prompt(&mut self, text: &str) {
-        let step = self.protocol.prompt(text);
-        self.apply(step).await;
+    pub fn prompt(&mut self, message: &Message) {
+        let step = self.protocol.prompt(message);
+        self.apply(step);
+    }
+
+    pub fn stop(&mut self) {
+        let step = self.protocol.stop();
+        self.apply(step);
     }
 
     /// Waits for the next event. After [`Event::Exited`], it only returns that again.
@@ -112,7 +119,7 @@ impl Session {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(message) => {
                     let step = self.protocol.receive(&message);
-                    self.apply(step).await;
+                    self.apply(step);
                 }
                 Err(_) => {
                     let line = String::from_utf8_lossy(&line);
@@ -124,34 +131,18 @@ impl Session {
 
     /// Asks the engine to finish, then stops it if it doesn't.
     pub async fn close(self) {
-        let Session {
-            mut child,
-            stdin,
-            lines,
-            ..
-        } = self;
-        drop(stdin);
+        let Session { mut child, outgoing, lines, .. } = self;
+        drop(outgoing);
         drop(lines);
-        if tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
             let _ = child.kill().await;
         }
     }
 
-    async fn apply(&mut self, step: Step) {
-        // Events first, so a failed write can't hide them.
+    fn apply(&mut self, step: Step) {
         self.pending.extend(step.events);
         for message in step.send {
-            let mut line = message.to_string().into_bytes();
-            line.push(b'\n');
-            if let Err(error) = self.stdin.write_all(&line).await {
-                // If the engine died, `next` reports why once its output ends.
-                self.pending
-                    .push_back(Event::Notice(format!("couldn't send a message: {error}")));
-                return;
-            }
+            let _ = self.outgoing.send(format!("{message}\n").into_bytes());
         }
     }
 
@@ -163,10 +154,6 @@ impl Session {
         };
         let stderr = self.stderr.lock().unwrap();
         let details = stderr.iter().cloned().collect::<Vec<_>>().join("\n");
-        Event::Exited(if details.is_empty() {
-            status
-        } else {
-            format!("{status}\n{details}")
-        })
+        Event::Exited(if details.is_empty() { status } else { format!("{status}\n{details}") })
     }
 }

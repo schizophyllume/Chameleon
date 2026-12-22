@@ -10,8 +10,10 @@ pub mod codex;
 pub mod pi;
 mod session;
 
-use serde_json::Value;
-use std::path::PathBuf;
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 pub use session::Session;
 
@@ -52,24 +54,105 @@ pub struct Step {
 
 impl Step {
     pub fn send(message: Value) -> Self {
-        Step {
-            send: vec![message],
-            events: vec![],
-        }
+        Step { send: vec![message], events: vec![] }
     }
 
     pub fn event(event: Event) -> Self {
-        Step {
-            send: vec![],
-            events: vec![event],
-        }
+        Step { send: vec![], events: vec![event] }
     }
 }
 
 pub trait Protocol: Send {
     fn start(&mut self) -> Step;
-    fn prompt(&mut self, text: &str) -> Step;
+    fn prompt(&mut self, message: &Message) -> Step;
+    /// Stops the current reply. It still ends with [`Event::Done`] or [`Event::Failed`].
+    fn stop(&mut self) -> Step;
     fn receive(&mut self, message: &Value) -> Step;
+}
+
+/// One message to the agent.
+#[derive(Debug, Clone, Default)]
+pub struct Message {
+    pub text: String,
+    pub images: Vec<Image>,
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Message { text: text.into(), images: vec![] }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub path: PathBuf,
+    pub mime: &'static str,
+    /// The file's contents in base64.
+    pub data: String,
+}
+
+impl Image {
+    /// None if the file isn't a kind of picture models can see.
+    pub fn open(path: &Path) -> io::Result<Option<Image>> {
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let mime = match extension.to_ascii_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return Ok(None),
+        };
+        let data = base64::engine::general_purpose::STANDARD.encode(fs::read(path)?);
+        Ok(Some(Image { path: path.into(), mime, data }))
+    }
+}
+
+/// The ways Chameleon can reach a model.
+#[derive(Debug, Clone)]
+pub enum Engine {
+    Claude,
+    Codex,
+    Antigravity,
+    Pi(pi::Source),
+}
+
+/// What an engine needs to know about the agent it's running.
+#[derive(Debug, Clone)]
+pub struct Agent {
+    pub instructions: String,
+    pub model: Option<String>,
+    /// A program that gives the agent tools over MCP. Agents have no other tools yet.
+    pub tools: Option<ToolServer>,
+    /// The folder the engine runs in.
+    pub cwd: PathBuf,
+    /// Where to put files the engine's program needs. Overwritten every time.
+    pub scratch: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolServer {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl ToolServer {
+    /// The format most MCP clients use.
+    fn config(&self) -> Value {
+        json!({"command": self.program, "args": self.args})
+    }
+}
+
+impl Engine {
+    pub fn prepare(&self, agent: &Agent) -> io::Result<(Launch, Box<dyn Protocol>)> {
+        Ok(match self {
+            Engine::Claude => (claude::launch(agent)?, Box::new(claude::Claude)),
+            Engine::Codex => (codex::launch(agent), Box::new(codex::Codex::new(agent.clone()))),
+            Engine::Antigravity => {
+                (acp::antigravity(agent), Box::new(acp::Acp::new(agent.clone())))
+            }
+            Engine::Pi(source) => (pi::launch(agent, source)?, Box::new(pi::Pi::new(source))),
+        })
+    }
 }
 
 /// How to run an engine's program.
@@ -82,6 +165,14 @@ pub struct Launch {
     pub env_remove: Vec<String>,
     pub cwd: PathBuf,
 }
+
+/// Whether a program can be found on this computer.
+pub fn is_installed(program: &str) -> bool {
+    which::which(program).is_ok()
+}
+
+/// How long a tool may take. Long enough for a person to answer a question.
+pub(crate) const TOOL_SECONDS: u64 = 900;
 
 pub(crate) fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()

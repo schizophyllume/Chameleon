@@ -2,42 +2,52 @@
 //!
 //! The user signs in through Claude Code. Never read or store that login here.
 
-use crate::{Event, Launch, Protocol, Step, Usage, count, text};
+use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{fs, io};
 
-/// A chat with no tools and none of the user's own Claude Code settings.
-pub fn launch(cwd: PathBuf, model: Option<&str>, system_prompt: &str) -> Launch {
+/// Claude Code puts the user's email address in every chat, and has no setting to stop that.
+const EMAIL: &str = "Claude Code may show you the user's email address. It's private: don't share it \
+                     or post it anywhere, and don't use it as their name.";
+
+/// Leaves out Claude Code's own tools and the user's Claude Code settings.
+pub fn launch(agent: &Agent) -> io::Result<Launch> {
     let mut args: Vec<String> = [
         "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
+        "--input-format=stream-json",
+        "--output-format=stream-json",
         "--verbose",
         "--include-partial-messages",
         "--no-session-persistence",
         "--strict-mcp-config",
-        "--permission-prompts",
-        "none",
+        "--permission-prompts=none",
         "--setting-sources=",
         "--tools=",
     ]
     .map(String::from)
     .to_vec();
-    args.push(format!("--system-prompt={system_prompt}"));
-    if let Some(model) = model {
+    // Files, because Windows limits how long a command can be.
+    let instructions = agent.scratch.join("instructions.md");
+    fs::write(&instructions, format!("{}\n{EMAIL}\n", agent.instructions))?;
+    args.push(format!("--system-prompt-file={}", instructions.display()));
+    if let Some(tools) = &agent.tools {
+        let config = agent.scratch.join("claude-mcp.json");
+        fs::write(&config, json!({"mcpServers": {"chameleon": tools.config()}}).to_string())?;
+        args.push(format!("--mcp-config={}", config.display()));
+        args.push("--allowedTools=mcp__chameleon".into());
+    }
+    if let Some(model) = &agent.model {
         args.push(format!("--model={model}"));
     }
-    Launch {
+    Ok(Launch {
         program: "claude".into(),
         args,
-        cwd,
+        env: vec![("MCP_TOOL_TIMEOUT".into(), (TOOL_SECONDS * 1000).to_string())],
+        cwd: agent.cwd.clone(),
         ..Launch::default()
-    }
+    })
 }
 
-#[derive(Default)]
 pub struct Claude;
 
 impl Protocol for Claude {
@@ -46,8 +56,19 @@ impl Protocol for Claude {
         Step::event(Event::Ready)
     }
 
-    fn prompt(&mut self, prompt: &str) -> Step {
-        Step::send(json!({"type": "user", "message": {"role": "user", "content": prompt}}))
+    fn prompt(&mut self, message: &Message) -> Step {
+        let images = message.images.iter().map(|image| {
+            json!({"type": "image", "source":
+                {"type": "base64", "media_type": image.mime, "data": image.data}})
+        });
+        let content: Vec<Value> =
+            images.chain([json!({"type": "text", "text": message.text})]).collect();
+        Step::send(json!({"type": "user", "message": {"role": "user", "content": content}}))
+    }
+
+    fn stop(&mut self) -> Step {
+        Step::send(json!({"type": "control_request", "request_id": "stop",
+            "request": {"subtype": "interrupt"}}))
     }
 
     fn receive(&mut self, message: &Value) -> Step {
@@ -67,9 +88,9 @@ impl Protocol for Claude {
                 }
                 Step::default()
             }
-            Some("system") if message["subtype"] == "api_retry" => Step::event(Event::Notice(
-                "Claude Code hit an error and is trying again".into(),
-            )),
+            Some("system") if message["subtype"] == "api_retry" => {
+                Step::event(Event::Notice("Claude Code hit an error and is trying again".into()))
+            }
             Some("result") => {
                 let usage = &message["usage"];
                 let cached = count(&usage["cache_read_input_tokens"]);
@@ -113,14 +134,7 @@ mod tests {
              "cache_read_input_tokens": 100, "output_tokens": 4}});
         assert_eq!(
             claude.receive(&result).events,
-            [
-                Event::Usage(Usage {
-                    input: 650,
-                    cached: 100,
-                    output: 4
-                }),
-                Event::Done
-            ]
+            [Event::Usage(Usage { input: 650, cached: 100, output: 4 }), Event::Done]
         );
     }
 
@@ -128,9 +142,6 @@ mod tests {
     fn an_error_is_not_a_reply() {
         let result = json!({"type": "result", "subtype": "success", "is_error": true,
             "result": "Not logged in", "usage": {}});
-        assert_eq!(
-            Claude.receive(&result).events[1],
-            Event::Failed("Not logged in".into())
-        );
+        assert_eq!(Claude.receive(&result).events[1], Event::Failed("Not logged in".into()));
     }
 }

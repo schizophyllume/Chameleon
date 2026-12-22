@@ -1,0 +1,258 @@
+//! Setup for a new agent, in the terminal. The work itself is in `chameleon-core`.
+
+use crate::{Result, service};
+use chameleon_core::access::Access;
+use chameleon_core::heartbeat::{Every, Heartbeat};
+use chameleon_core::profile::{EngineSettings, Home, MemoryStyle, NewAgent, Settings};
+use chameleon_core::secrets;
+use chameleon_engine::pi::is_claude_plan_login;
+use std::io::{IsTerminal, Write, stdin, stdout};
+use std::path::PathBuf;
+
+pub fn run(home: &Home) -> Result<()> {
+    println!("Let's make a new agent. Press Enter to take the answer in [brackets].");
+    println!("Everything can be changed later.\n");
+
+    let name = loop {
+        let name = ask("What's their name?", None)?;
+        match home.check_name(&name) {
+            Ok(()) => break name,
+            Err(error) => println!("  {error}"),
+        }
+    };
+    let picture = loop {
+        let path = ask("A picture of them? Give a file, or press Enter to skip.", Some(""))?;
+        if path.is_empty() {
+            break None;
+        }
+        let path = file_path(&path);
+        if path.is_file() {
+            break Some(path);
+        }
+        println!("  there's no file at {}", path.display());
+    };
+    println!("\nWho are they? Write as much as you like, then an empty line to finish.");
+    println!("(Leave it empty to start blank.)");
+    let mut soul = String::new();
+    loop {
+        let line = read_line("  ")?;
+        if line.is_empty() {
+            break;
+        }
+        soul.push_str(&line);
+        soul.push('\n');
+    }
+
+    let user = optional("\nWhat should they call you? Press Enter to skip.")?;
+
+    let (engine, key) = engine()?;
+
+    let memory = match choose(
+        "How should they remember things?",
+        &[
+            "A small memory they always see, and an archive they can search",
+            "Just the small memory",
+            "No memory: every chat starts fresh",
+        ],
+    )? {
+        0 => MemoryStyle::Archive,
+        1 => MemoryStyle::File,
+        _ => MemoryStyle::None,
+    };
+    let transcripts = yes_or_no("\nSave every chat in their folder?", true)?;
+    let keepsakes = yes_or_no(
+        "Give them a keepsakes folder, for pictures and moments they want to keep?",
+        true,
+    )?;
+    let access = access()?;
+    let heartbeat = heartbeat()?;
+
+    // The key first: if the keyring fails, there's no half-working agent.
+    if let (Some(name), Some(key)) = (engine.key_name(), key) {
+        secrets::set(name, &key)?;
+    }
+    let settings =
+        Settings { name, user, memory, transcripts, keepsakes, engine, access, heartbeat };
+    let profile = home.create(NewAgent { settings, soul, picture })?;
+    println!("\n{} is ready, in {}", profile.settings.name, profile.folder.display());
+    if profile.settings.heartbeat.is_some() {
+        println!("\nHeartbeats only happen while Chameleon is running.");
+        if yes_or_no("Start it now, and whenever you log in?", true)?
+            && let Err(error) = service::install(home)
+        {
+            // The agent is made, so this isn't a failed setup.
+            println!("  that didn't work: {error}");
+        }
+    }
+    println!("Talk to them with: chameleon chat \"{}\"", profile.settings.name);
+    Ok(())
+}
+
+fn access() -> Result<Access> {
+    println!("\nWhich of your folders can they use? One per line, then an empty line.");
+    println!("(Leave it empty to keep your files private.)");
+    let mut access = Access::default();
+    loop {
+        let line = read_line("  ")?;
+        if line.is_empty() {
+            break;
+        }
+        let folder = file_path(&line);
+        if folder.is_dir() {
+            access.folders.push(std::path::absolute(folder)?);
+        } else {
+            println!("  there's no folder at {}", folder.display());
+        }
+    }
+    access.shell = yes_or_no(
+        "Can they run commands? A command can reach everything you can, not just those folders.",
+        false,
+    )?;
+    if access.any() {
+        access.ask = yes_or_no("Ask you before each change or command?", true)?;
+    }
+    Ok(access)
+}
+
+fn heartbeat() -> Result<Option<Heartbeat>> {
+    println!("\nA heartbeat wakes them up regularly, even when nobody's talking to them.");
+    let every = loop {
+        let answer = ask("How often? Such as 30m, 2h or 1d. Press Enter for never.", Some(""))?;
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        match Every::try_from(answer) {
+            Ok(every) => break every,
+            Err(error) => println!("  {error}"),
+        }
+    };
+    let message = ask("What should it say to them?", Some("This time is yours."))?;
+    Ok(Some(Heartbeat { every, message }))
+}
+
+/// The engine, and its key if there's a new one to save.
+fn engine() -> Result<(EngineSettings, Option<String>)> {
+    let installed = |program: &str| match which::which(program) {
+        Ok(_) => "",
+        Err(_) => " (not installed)",
+    };
+    let choice = choose(
+        "How should they connect to a model?",
+        &[
+            &format!("Your Claude Code{}", installed("claude")),
+            &format!("Your Codex{}", installed("codex")),
+            &format!("Your Antigravity{}", installed("agy")),
+            "An API provider, such as OpenRouter, Anthropic or OpenAI",
+            "A local model or a reseller, by its address",
+        ],
+    )?;
+    let own_model = "Which model? Press Enter for its default.";
+    Ok(match choice {
+        0 => (EngineSettings::Claude { model: optional(own_model)? }, None),
+        1 => (EngineSettings::Codex { model: optional(own_model)? }, None),
+        2 => (EngineSettings::Antigravity {}, None),
+        3 => {
+            let provider = ask("Which provider?", Some("openrouter"))?.to_lowercase();
+            let model = ask("Which model? Use the provider's name for it.", None)?;
+            let key = key(&provider, "Its API key?")?;
+            (EngineSettings::Provider { provider, model }, key)
+        }
+        _ => {
+            let url = ask("What's its address?", Some("http://localhost:11434/v1"))?;
+            let model = ask("Which model?", None)?;
+            let key = key(&url, "Its API key? Press Enter if it doesn't need one.")?;
+            (EngineSettings::Endpoint { url, model }, key)
+        }
+    })
+}
+
+/// Asks for a key without showing it. None keeps whatever is already saved.
+fn key(name: &str, question: &str) -> Result<Option<String>> {
+    if secrets::get(name)?.is_some()
+        && yes_or_no(&format!("Use the key you saved for {name}?"), true)?
+    {
+        return Ok(None);
+    }
+    loop {
+        print!("{question} It goes in your system keyring.\n> ");
+        stdout().flush()?;
+        let key = match stdin().is_terminal() {
+            true => rpassword::read_password()?,
+            false => read_line("")?,
+        };
+        let key = key.trim();
+        if is_claude_plan_login(key) {
+            println!("  That's a Claude plan login, not an API key. For a plan, use Claude Code.");
+            continue;
+        }
+        return Ok((!key.is_empty()).then(|| key.to_owned()));
+    }
+}
+
+fn read_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    stdout().flush()?;
+    let mut line = String::new();
+    if stdin().read_line(&mut line)? == 0 {
+        return Err("setup stopped, nothing was saved".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+/// Without a default, asks again until there's an answer.
+fn ask(question: &str, default: Option<&str>) -> Result<String> {
+    loop {
+        println!("{question}");
+        let shown = default.filter(|default| !default.is_empty());
+        let answer = read_line(&shown.map_or("> ".into(), |default| format!("[{default}] > ")))?;
+        match default {
+            _ if !answer.is_empty() => return Ok(answer),
+            Some(default) => return Ok(default.into()),
+            None => {}
+        }
+    }
+}
+
+fn optional(question: &str) -> Result<Option<String>> {
+    Ok(Some(ask(question, Some(""))?).filter(|answer| !answer.is_empty()))
+}
+
+/// Returns the position of the chosen option. The first is the default.
+fn choose(question: &str, options: &[&str]) -> Result<usize> {
+    println!("\n{question}");
+    for (number, option) in options.iter().enumerate() {
+        println!("  {}. {option}", number + 1);
+    }
+    loop {
+        let answer = read_line("[1] > ")?;
+        if answer.is_empty() {
+            return Ok(0);
+        }
+        match answer.parse::<usize>() {
+            Ok(number) if (1..=options.len()).contains(&number) => return Ok(number - 1),
+            _ => println!("  a number from 1 to {}, please", options.len()),
+        }
+    }
+}
+
+fn yes_or_no(question: &str, default: bool) -> Result<bool> {
+    println!("{question}");
+    let shown = if default { "yes" } else { "no" };
+    loop {
+        match read_line(&format!("[{shown}] > "))?.to_lowercase().as_str() {
+            "" => return Ok(default),
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => println!("  yes or no, please"),
+        }
+    }
+}
+
+/// A path as people paste them: maybe quoted, maybe starting with `~`.
+pub fn file_path(text: &str) -> PathBuf {
+    let text = text.trim().trim_matches(['"', '\'']);
+    match (text.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => text.into(),
+    }
+}

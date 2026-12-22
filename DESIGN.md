@@ -1,8 +1,8 @@
-# Chameleon design (draft 3, 21 Dec 2026)
+# Chameleon design (draft 5, 21 Dec 2026)
 
 A public, open agent harness. Bare bones by default, does the basics well, and is easy to add anything to.
 
-Status: the engine test (build step 1) exists; see the [README](README.md). Items marked **(proposed)** haven't been agreed yet.
+Status: build steps 1 to 3 work in the terminal; see the [README](README.md). Items marked **(proposed)** haven't been agreed yet.
 
 ## Goals
 1. Bare minimum by default. Anything not everyone needs is an add-on.
@@ -50,9 +50,17 @@ Chameleon is Rust. It runs one engine process per agent. There are two kinds of 
 - Say "runs Claude Code" in plain text only. No Claude names or logos in Chameleon's branding.
 - Running it in a product means agreeing to Anthropic's Commercial Terms. Read these before release.
 
+**Agents only get the tools the user gave them.** Official apps can bring their own. Codex adds every app connected to the user's ChatGPT account, so Chameleon turns those off, along with Codex's shell and the user's other MCP servers. Check what an engine really gives an agent whenever one is added or updated.
+
 **pi never gets a Claude plan login.** pi can sign in to one itself, but Anthropic doesn't allow other apps to do that. Chameleon doesn't offer it, and refuses a Claude plan token given as an API key.
 
-**The tradeoff:** official apps bring their own system prompt, compaction and caching, so Chameleon has less control there than with pi. The GUI should show what each engine supports instead of pretending they're all the same.
+**What Claude Code adds.** Chameleon replaces Claude Code's system prompt with the agent's own. Claude Code still adds one line saying it's a Claude agent, a short note about the computer and model, and the user's email address. Seen in its real requests on 21 Dec 2026 (version 2.1.322); no single setting removes the email. The agent is told to keep it private. Agents on an API key through pi don't get it.
+
+**Leaving the email out, by hand.** The email comes from the account details Claude Code saves at sign-in. A test with a made-up token had no email when Claude Code used its own empty folder (`CLAUDE_CONFIG_DIR`) and a token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`). Not yet tried with a real one. Users can set both themselves before `chameleon start`; the login service doesn't pass them on. Chameleon must not ask for, store or pass around that token itself, because Anthropic doesn't let other apps hold plan logins.
+
+**Watch out for bare mode.** Anthropic's docs say `--bare` will become the default for `claude -p`, which is how Chameleon runs it. Bare mode ignores plan logins. Check this whenever Claude Code updates.
+
+**The tradeoff:** official apps bring their own additions, compaction and caching, so Chameleon has less control there than with pi. The GUI should show what each engine supports instead of pretending they're all the same.
 
 Memory, keepsakes and add-on tools are offered to agents through MCP, so one version should work with both kinds of engine.
 
@@ -102,7 +110,9 @@ at_most_every = "10m"   # events in between arrive together
 Both are supported from the first release, and automatic builds test both from the start.
 - **Secrets:** Secret Service on Linux, Credential Manager on Windows.
 - **Shell tool:** bash on Linux. Windows needs a choice between PowerShell and Git Bash; check what each engine expects.
-- **Background daemon:** systemd user service on Linux, start at login on Windows.
+- **Background daemon:** always runs as the user, because it needs their keyring and logins.
+  - Linux: systemd, OpenRC, dinit or runit (with turnstile). Anything else uses the desktop's autostart, which doesn't restart it after a crash.
+  - Windows: a startup entry, not a Windows service, which couldn't reach the user's logins.
 - **Paths:** always built in code from the user's home folder, never hardcoded.
 
 ## Profiles
@@ -124,12 +134,12 @@ Secrets live in the system keyring, never in a profile. pi keeps its own login f
 ### Keepsakes
 A place for things the agent wants to hold on to: pictures, moments, letters.
 - Turned on or off at setup, like transcripts.
-- The agent chooses what goes in. Each item is a file plus a small note: date, who was there, why it mattered.
+- The agent chooses what goes in. Each item is a small folder: a note (date, who was there, why it mattered), plus any words or file they kept.
 - Separate from memory. It isn't loaded into every chat, and never auto-summarized or auto-cleaned.
 - The GUI shows it as a scrapbook. **(proposed)**
 
 ### Setup steps
-1. Name, picture, personality (or start blank)
+1. Name, picture, personality (or start blank), and what they should call the user
 2. How to connect, and which model
 3. Memory: simple file, file + archive, or none
 4. Save transcripts?
@@ -161,6 +171,7 @@ Connectors run as separate programs, so one crashing can't take down an agent.
 ```
 crates/
   core/       profiles, config, secrets, memory, keepsakes
+  cli/        the `chameleon` command: setup and chat in the terminal
   engine/     shared engine interface, with one translator per engine
   daemon/     keeps agents running, heartbeats, event rules
   addons/     loads add-ons, checks permissions
@@ -180,12 +191,13 @@ docs/
 - No automatic memory editing by default.
 
 ## Build order
-1. **Engine test:** a small terminal program that chats through pi (API and local) and all three official apps, on Linux and then Windows. This tests the riskiest idea first.
-2. **Profiles + setup**, including memory, transcripts and keepsakes
-3. **GUI:** chat, themes, panels, monitors
-4. **Add-ons + the builder skill**
-5. **Discord**, the first real test of the add-on system
-6. **Public release**
+1. **Engine test:** done on Linux with Claude Code, Codex and pi. Still to try: Antigravity, API keys and Windows.
+2. **Profiles + setup**, including memory, transcripts and keepsakes: done in the terminal. Setup doesn't ask about add-ons until those exist.
+3. **Daemon + access:** done on Linux with Claude Code and Codex. Agents keep running, have heartbeats, and only touch what the user allowed (folders, shell, ask first or not). Still to try on real systems: OpenRC, dinit, runit, desktop autostart and Windows.
+4. **GUI:** chat, themes, panels, monitors
+5. **Add-ons + the builder skill**, including events that wake an agent
+6. **Discord**, the first real test of the add-on system
+7. **Public release**
 
 ## Licence
 MIT, same as pi.

@@ -1,78 +1,66 @@
 //! pi, for API keys, resellers and local models.
 
-use crate::{Event, Launch, Protocol, Step, Usage, count, text};
+use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::{fs, io};
 
-/// The environment variable that carries a custom endpoint's key to pi, so it's never on disk.
-const ENDPOINT_KEY: &str = "CHAMELEON_ENDPOINT_KEY";
-const ENDPOINT_PROVIDER: &str = "chameleon-endpoint";
+/// The environment variable that carries a key to pi, so it's never on disk.
+const KEY: &str = "CHAMELEON_MODEL_KEY";
+const ENDPOINT: &str = "chameleon-endpoint";
 
-pub struct Config {
-    /// Where pi keeps its settings. Chameleon's own, not the user's `~/.pi`.
-    pub agent_dir: PathBuf,
-    pub cwd: PathBuf,
-    pub source: Source,
-    pub model: String,
-    pub system_prompt: String,
-}
-
+#[derive(Debug, Clone)]
 pub enum Source {
-    /// A provider pi knows, with its key in the environment.
-    Provider(String),
+    /// A provider pi knows. Without a key, pi looks for the provider's usual variable.
+    Provider { name: String, key: Option<String> },
     /// Anything that speaks OpenAI's chat API: a local server or a reseller.
     Endpoint { url: String, key: Option<String> },
 }
 
-/// A chat with no tools, extensions or skills. Writes pi's model list for an endpoint.
-pub fn launch(config: &Config) -> io::Result<Launch> {
-    fs::create_dir_all(&config.agent_dir)?;
-    let mut env = vec![];
-    let provider = match &config.source {
-        Source::Provider(name) => name.as_str(),
-        Source::Endpoint { url, key } => {
-            let models = json!({"providers": {ENDPOINT_PROVIDER: {
-                "baseUrl": url, "api": "openai-completions", "apiKey": format!("${ENDPOINT_KEY}"),
-                "models": [{"id": config.model}]}}});
-            fs::write(
-                config.agent_dir.join("models.json"),
-                format!("{models:#}\n"),
-            )?;
-            // Local servers ignore the key, but pi hides models that have none.
-            env.push((
-                ENDPOINT_KEY.into(),
-                key.clone().unwrap_or_else(|| "none".into()),
-            ));
-            ENDPOINT_PROVIDER
-        }
+/// Leaves out pi's own tools, and any extensions and skills.
+pub fn launch(agent: &Agent, source: &Source) -> io::Result<Launch> {
+    let Some(model) = &agent.model else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pi needs to know which model"));
     };
+    // Chameleon's own pi settings, not the user's `~/.pi`.
+    let agent_dir = agent.scratch.join("pi");
+    fs::create_dir_all(&agent_dir)?;
 
-    let saved = match fs::read_to_string(config.agent_dir.join("auth.json")) {
+    let key_reference = format!("${KEY}");
+    let (provider, key, settings) = match source {
+        Source::Provider { name, key: Some(key) } => {
+            (name.as_str(), Some(key.as_str()), json!({name: {"apiKey": key_reference}}))
+        }
+        Source::Provider { name, key: None } => (name.as_str(), None, json!({})),
+        Source::Endpoint { url, key } => (
+            ENDPOINT,
+            // Local servers ignore the key, but pi hides models that have none.
+            Some(key.as_deref().unwrap_or("none")),
+            json!({ENDPOINT: {"baseUrl": url, "api": "openai-completions",
+                "apiKey": key_reference, "models": [{"id": model}]}}),
+        ),
+    };
+    let saved = match fs::read_to_string(agent_dir.join("auth.json")) {
         Ok(saved) => saved,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
     let from_env = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].map(std::env::var);
-    let credentials = from_env
-        .iter()
-        .flatten()
-        .chain(env.iter().map(|(_, value)| value));
-    if credentials
-        .chain([&saved])
-        .any(|credential| is_claude_plan_login(credential))
-    {
+    let mut credentials = from_env.iter().flatten().map(String::as_str).chain(key).chain([&*saved]);
+    if credentials.any(is_claude_plan_login) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "that's a Claude plan login, not an API key. Use the Claude Code engine for a plan",
         ));
     }
+    fs::write(agent_dir.join("models.json"), json!({"providers": settings}).to_string())?;
 
-    let args = [
+    let instructions = agent.scratch.join("instructions.md");
+    fs::write(&instructions, &agent.instructions)?;
+    let mut args: Vec<String> = [
         "--mode",
         "rpc",
         "--no-session",
-        "--no-tools",
+        "--no-builtin-tools",
         "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
@@ -81,42 +69,57 @@ pub fn launch(config: &Config) -> io::Result<Launch> {
         "--provider",
         provider,
         "--model",
-        &config.model,
+        model,
         "--system-prompt",
-        &config.system_prompt,
+        &instructions.display().to_string(),
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut servers = json!({});
+    if let Some(tools) = &agent.tools {
+        servers["chameleon"] = tools.config();
+        servers["chameleon"]["exposure"] = "direct".into();
+        servers["chameleon"]["timeout"] = TOOL_SECONDS.into();
+        args.extend(["--extension", "builtin:mcp"].map(String::from));
+    }
+    fs::write(agent_dir.join("mcp.json"), json!({"mcpServers": servers}).to_string())?;
+
+    let mut env = vec![
+        ("PI_CODING_AGENT_DIR".into(), agent_dir.display().to_string()),
+        ("PI_CACHE_RETENTION".into(), "long".into()),
     ];
-    env.push((
-        "PI_CODING_AGENT_DIR".into(),
-        config.agent_dir.display().to_string(),
-    ));
-    env.push(("PI_CACHE_RETENTION".into(), "long".into()));
+    env.extend(key.map(|key| (KEY.into(), key.into())));
     Ok(Launch {
         program: "pi".into(),
-        args: args.map(String::from).to_vec(),
+        args,
         env,
         env_remove: vec!["ANTHROPIC_OAUTH_TOKEN".into()],
-        cwd: config.cwd.clone(),
+        cwd: agent.cwd.clone(),
     })
 }
 
 /// Anthropic doesn't allow other apps to use Claude plan logins, so pi must never get one.
-fn is_claude_plan_login(credential: &str) -> bool {
+pub fn is_claude_plan_login(credential: &str) -> bool {
     credential.contains("sk-ant-oat")
 }
 
 #[derive(Default)]
 pub struct Pi {
+    sees_images: bool,
     usage: Usage,
     error: Option<String>,
 }
 
 impl Pi {
+    pub fn new(source: &Source) -> Self {
+        // An endpoint doesn't say what its model can see, so pi treats it as text only.
+        let sees_images = matches!(source, Source::Provider { .. });
+        Pi { sees_images, ..Pi::default() }
+    }
+
     fn finish(&mut self) -> Step {
         let end = self.error.take().map_or(Event::Done, Event::Failed);
-        Step {
-            send: vec![],
-            events: vec![Event::Usage(self.usage), end],
-        }
+        Step { send: vec![], events: vec![Event::Usage(self.usage), end] }
     }
 }
 
@@ -125,9 +128,24 @@ impl Protocol for Pi {
         Step::send(json!({"type": "get_state"}))
     }
 
-    fn prompt(&mut self, prompt: &str) -> Step {
-        *self = Pi::default();
-        Step::send(json!({"type": "prompt", "message": prompt}))
+    fn prompt(&mut self, message: &Message) -> Step {
+        self.usage = Usage::default();
+        self.error = None;
+        let mut events = vec![];
+        if !self.sees_images && !message.images.is_empty() {
+            let notice = "this model gets the file's name, but can't see the picture";
+            events.push(Event::Notice(notice.into()));
+        }
+        let images = message.images.iter().filter(|_| self.sees_images);
+        let images = images
+            .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
+        let images: Vec<Value> = images.collect();
+        let send = json!({"type": "prompt", "message": message.text, "images": images});
+        Step { send: vec![send], events }
+    }
+
+    fn stop(&mut self) -> Step {
+        Step::send(json!({"type": "abort"}))
     }
 
     fn receive(&mut self, message: &Value) -> Step {
@@ -139,9 +157,7 @@ impl Protocol for Pi {
             // Nothing else follows a prompt that pi handled itself.
             Some("response") if message["data"]["disposition"] == "handled" => self.finish(),
             Some("message_update") if message["assistantMessageEvent"]["type"] == "text_delta" => {
-                Step::event(Event::Text(text(
-                    &message["assistantMessageEvent"]["delta"],
-                )))
+                Step::event(Event::Text(text(&message["assistantMessageEvent"]["delta"])))
             }
             Some("message_end") if message["message"]["role"] == "assistant" => {
                 let reply = &message["message"];
@@ -152,12 +168,7 @@ impl Protocol for Pi {
                 self.usage.output += count(&usage["output"]);
                 // pi may still retry, which replaces this.
                 self.error = matches!(reply["stopReason"].as_str(), Some("error" | "aborted"))
-                    .then(|| {
-                        reply["errorMessage"]
-                            .as_str()
-                            .unwrap_or("stopped")
-                            .to_owned()
-                    });
+                    .then(|| reply["errorMessage"].as_str().unwrap_or("stopped").to_owned());
                 Step::default()
             }
             Some("auto_retry_start") => Step::event(Event::Notice(format!(
@@ -178,7 +189,7 @@ mod tests {
     #[test]
     fn waits_for_retries_before_finishing() {
         let mut pi = Pi::default();
-        pi.prompt("hi");
+        pi.prompt(&"hi".into());
         let failed = json!({"type": "message_end", "message": {"role": "assistant",
             "stopReason": "error", "errorMessage": "overloaded", "usage": {}}});
         assert!(pi.receive(&failed).events.is_empty());
@@ -187,43 +198,32 @@ mod tests {
         pi.receive(&good);
         assert_eq!(
             pi.receive(&json!({"type": "agent_settled"})).events,
-            [
-                Event::Usage(Usage {
-                    input: 15,
-                    cached: 10,
-                    output: 2
-                }),
-                Event::Done
-            ]
+            [Event::Usage(Usage { input: 15, cached: 10, output: 2 }), Event::Done]
         );
     }
 
     #[test]
     fn refuses_a_claude_plan_login() {
         let dir = std::env::temp_dir().join(format!("chameleon-pi-test-{}", std::process::id()));
-        let config = |key: &str| Config {
-            agent_dir: dir.clone(),
+        fs::create_dir_all(dir.join("pi")).unwrap();
+        let agent = Agent {
+            instructions: String::new(),
+            model: Some("m".into()),
+            tools: None,
             cwd: dir.clone(),
-            source: Source::Endpoint {
-                url: "http://localhost".into(),
-                key: Some(key.into()),
-            },
-            model: "m".into(),
-            system_prompt: String::new(),
+            scratch: dir.clone(),
         };
-        assert!(launch(&config("sk-ant-oat01-fake")).is_err());
-        assert!(launch(&config("sk-ant-api03-fake")).is_ok());
-        let models = fs::read_to_string(dir.join("models.json")).unwrap();
-        assert!(
-            !models.contains("fake"),
-            "the key must not be written to disk"
-        );
-        fs::write(
-            dir.join("auth.json"),
-            r#"{"anthropic":{"access":"sk-ant-oat01-fake"}}"#,
-        )
-        .unwrap();
-        assert!(launch(&config("fine")).is_err());
+        let try_key = |key: &str| {
+            let url = "http://localhost".into();
+            launch(&agent, &Source::Endpoint { url, key: Some(key.into()) })
+        };
+        assert!(try_key("sk-ant-oat01-fake").is_err());
+        assert!(try_key("sk-ant-api03-fake").is_ok());
+        let models = fs::read_to_string(dir.join("pi/models.json")).unwrap();
+        assert!(!models.contains("fake"), "the key must not be written to disk");
+        let login = r#"{"anthropic":{"access":"sk-ant-oat01-fake"}}"#;
+        fs::write(dir.join("pi/auth.json"), login).unwrap();
+        assert!(try_key("fine").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

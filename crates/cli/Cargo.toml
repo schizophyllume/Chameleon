@@ -1,0 +1,13 @@
+[package]
+name = "chameleon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chameleon-core = { path = "../core" }
+chameleon-daemon = { path = "../daemon" }
+chameleon-engine = { path = "../engine" }
+rpassword = "7"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
+which = "8"
