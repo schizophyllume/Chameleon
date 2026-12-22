@@ -11,7 +11,9 @@ export function popUp(title, back, ...inside) {
   dialog.replaceChildren(
     make("div", "pop-top", ...(back ? [iconButton("back", "Back", back)] : []), heading, iconButton("close", "Close", closePopUp)), body);
   // So a stray click doesn't lose what's been filled in.
-  dialog.onclick = (event) => !body.querySelector("input") && event.target === dialog && closePopUp();
+  dialog.onclick = (event) => {
+    if (!body.querySelector("input") && event.target === dialog) closePopUp();
+  };
   if (!dialog.open) dialog.showModal();
 }
 
