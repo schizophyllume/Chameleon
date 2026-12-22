@@ -1,6 +1,7 @@
 //! The full record of each chat: a file for each, with one JSON object per line.
 
 use crate::files::{self, invalid};
+use crate::oldchats::is_old;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -72,10 +73,10 @@ impl Records {
     }
 
     /// What's new in every record since a line of one of them, in order. Leaves out what nobody
-    /// said, such as errors.
+    /// said, such as errors, and records from other apps.
     pub fn since(&self, name: &str, line: usize) -> io::Result<Vec<(String, usize, Vec<String>)>> {
         let mut names = self.list()?;
-        names.retain(|one| one.as_str() >= name);
+        names.retain(|one| one.as_str() >= name && !is_old(one));
         names.reverse();
         let mut new = vec![];
         for one in names {
@@ -167,5 +168,8 @@ mod tests {
         assert_eq!(found, [format!("{name}:1: Robin: Did you see the owl?")]);
         assert_eq!(records.read(&name, 2).unwrap(), "Moth: Yes! A barn owl.");
         assert!(records.read("../../secret", 1).is_err());
+        fs::write(folder.path().join("2020-01-01T00-00-00-old.jsonl"), "{\"from\":\"a\"}").unwrap();
+        assert_eq!(records.list().unwrap().len(), 3);
+        assert_eq!(records.since("", 0).unwrap().len(), 1, "old ones aren't news");
     }
 }

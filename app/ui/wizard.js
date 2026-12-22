@@ -3,7 +3,7 @@
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
 import { refer, referAll, say, speakOf } from "./say.js";
-import { extraFields, pickSource, wakeFields } from "./extras.js";
+import { BRING, bringFields, canBring, extraFields, fileName, wakeFields } from "./extras.js";
 import { youFields } from "./settings.js";
 import { setUp, updateOffer } from "./setup.js";
 import { cornerCards, fontFields, themeCards } from "./theme.js";
@@ -252,8 +252,11 @@ const QUESTIONS = {
     icon: "person",
     title: () => "Who are they?",
     ready: (answers) => answers.name_later || Boolean(answers.name.trim()),
-    review: ({ name, name_later, pronouns, pronouns_later }) =>
-      ["Name", name_later ? refer("Up to them") : name.trim(), pronouns_later ? refer("Pronouns up to them") : pronouns],
+    review: (answers) => ["Name", answers.name_later ? refer("Up to them") : answers.name.trim(), [
+      answers.pronouns_later ? refer("Pronouns up to them") : answers.pronouns,
+      answers.soul.trim().split("\n")[0] || "No personality yet",
+      answers.source && canBring(answers) && `${refer("A helper brings their memories from")} ${fileName(answers.source)}`,
+    ].filter(Boolean).join(" · ")],
     check: (answers) => answers.name_later || invoke("check_name", { name: answers.name }),
     draw(answers, wizard) {
       const picture = make("div", "pictures");
@@ -272,26 +275,7 @@ const QUESTIONS = {
           drawPicture();
         }, "Take it away")] : []));
       drawPicture();
-      return [
-        ...pickOrType({
-          label: refer("Their name"), value: answers.name, picks: [], later: answers.name_later,
-          changed: (name, name_later) => wizard.set({ name: name ?? "", name_later }),
-        }),
-        ...pronounFields(answers.pronouns, (pronouns, pronouns_later) => {
-          speakOf(pronouns);
-          wizard.set({ pronouns, pronouns_later });
-        }, answers.pronouns_later),
-        picture];
-    },
-  },
-  soul: {
-    icon: "words",
-    title: ({ name }) => (name.trim() ? `What is ${name.trim()} like?` : "What are they like?"),
-    about: () => "If you're migrating from another provider, add their SOUL.md or persona file here.",
-    review: (answers) => ["Personality", answers.soul.trim() ? answers.soul.trim().split("\n")[0] : "Blank for now"],
-    draw(answers, wizard) {
-      const words = box("textarea", { rows: 11, value: answers.soul });
-      words.setAttribute("aria-label", "Personality");
+      const words = box("textarea", { rows: 6, value: answers.soul });
       words.addEventListener("input", () => wizard.set({ soul: words.value }));
       const load = button("quiet-button", async () => {
         try {
@@ -303,26 +287,24 @@ const QUESTIONS = {
           wizard.problem(error);
         }
       }, icon("file"), "Choose a file");
-      const bring = make("div", "pictures");
-      const drawBring = () => bring.replaceChildren(load,
-        ...(answers.memory === "none" ? [] : answers.source
-          ? [make("span", "given", icon("folder"), refer("A helper will bring their memories from "), answers.source.split(/[\\/]/).filter(Boolean).at(-1) ?? answers.source,
-            iconButton("close", "Don't bring it in", () => {
-              wizard.set({ source: null });
-              drawBring();
-            }))]
-          : [button("quiet-button", async () => {
-            try {
-              wizard.set({ source: await pickSource() });
-              drawBring();
-            } catch (error) {
-              wizard.problem(error);
-            }
-          }, icon("memory"), refer("Bring their memories")),
-          // The second "them" is the memories, so it isn't referred.
-          make("small", "", refer("Pick their old folder,"), " and a helper copies them in.")]));
-      drawBring();
-      return [bring, words, toggle(refer("Let them edit this"), refer("Their pronouns too. You see each change."), answers.can_edit_self, (on) => wizard.set({ can_edit_self: on }))];
+      const about = make("div", "stack");
+      const drawAbout = () => about.replaceChildren(
+        field(refer("What are they like?"), words),
+        make("div", "pictures", load, make("small", "", "Such as a SOUL.md or persona file")),
+        toggle(refer("Let them edit this"), refer("Their pronouns too. You see each change."), answers.can_edit_self, (on) => wizard.set({ can_edit_self: on })),
+        ...(canBring(answers) ? [bringFields(answers.source, (source) => wizard.set({ source }), wizard.problem)] : []));
+      drawAbout();
+      return [
+        ...pickOrType({
+          label: refer("Their name"), value: answers.name, picks: [], later: answers.name_later,
+          changed: (name, name_later) => wizard.set({ name: name ?? "", name_later }),
+        }),
+        ...pronounFields(answers.pronouns, (pronouns, pronouns_later) => {
+          speakOf(pronouns);
+          wizard.set({ pronouns, pronouns_later });
+          drawAbout();
+        }, answers.pronouns_later),
+        picture, about];
     },
   },
   extras: {
@@ -372,7 +354,7 @@ const QUESTIONS = {
         wizard.set({ prompt: text === null ? prompt : { ...prompt, [id]: text } });
         return true;
       },
-      pages: Object.fromEntries([["name", "who"], ["soul", "soul"], ...(answers.first ? [["you", "you"]] : [])].map(([part, page]) => [part, () => wizard.go(page, "told")])),
+      pages: Object.fromEntries([["name", "who"], ["soul", "who"], ...(answers.first ? [["you", "you"]] : [])].map(([part, page]) => [part, () => wizard.go(page, "told")])),
       problem: wizard.problem,
       live: true,
       time: { on: answers.tell_time, changed: (tell_time) => wizard.set({ tell_time }) },
@@ -406,7 +388,7 @@ async function makeAll(answers) {
   const helpers = [];
   const help = async (job, say, source = null) => helpers.push({ id: await invoke("make_helper", { job, agent, source }), say });
   if (answers.memory === "custom") await help("memory", answers.memoryWish.trim());
-  if (answers.source && answers.memory !== "none") await help("import", "Bring their memories in, please.", answers.source);
+  if (answers.source && canBring(answers)) await help("import", BRING, answers.source);
   if (answers.addonWish.trim()) await help("addon", answers.addonWish.trim());
   return { agent, helpers };
 }
@@ -474,8 +456,8 @@ export function openWizard({ first, made, cancel }) {
     },
     problem(error) {
       wrong.textContent = String(error);
-      wrong.hidden = false;
-      wrong.scrollIntoView({ block: "nearest" });
+      wrong.hidden = !error;
+      if (error) wrong.scrollIntoView({ block: "nearest" });
     },
     /** `from` is where to come back to. */
     go(id, from) {
@@ -532,7 +514,7 @@ export function openWizard({ first, made, cancel }) {
 
     const known = answers.name.trim() || answers.preview;
     const facts = steps.slice(0, now === "review" ? steps.length : at + 1)
-      .filter((id) => QUESTIONS[id].review && !["who", "soul", "told"].includes(id) && (QUESTIONS[id].ready?.(answers) ?? true))
+      .filter((id) => QUESTIONS[id].review && !["who", "told"].includes(id) && (QUESTIONS[id].ready?.(answers) ?? true))
       .map((id) => [id, QUESTIONS[id].review(answers)[1]])
       .filter(([id, value]) => value !== NOTHING[id])
       .map(([id, value]) => make("li", "", icon(QUESTIONS[id].icon), make("span", "", value)));

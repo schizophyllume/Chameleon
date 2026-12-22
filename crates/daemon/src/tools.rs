@@ -8,18 +8,20 @@ use crate::agent::{Agent, Command};
 use crate::{check, judge};
 use chameleon_core::access::{Ask, Change, Reach};
 use chameleon_core::addons::Addon;
+use chameleon_core::config::Config;
 use chameleon_core::files::{self, invalid};
 use chameleon_core::heartbeat::{Every, Heartbeat};
 use chameleon_core::helpers::Job;
 use chameleon_core::keepsakes::NewKeepsake;
 use chameleon_core::memory::Memory;
 use chameleon_core::missed::Missed;
+use chameleon_core::oldchats::{self, Chat};
 use chameleon_core::profile::{Own, Profile, Setting};
 use chameleon_core::wake::{Quiet, Rule};
 use chameleon_engine::{CHECK, Image};
 use serde_json::{Value, json};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -130,6 +132,28 @@ pub fn own(profile: &Profile) -> Vec<Value> {
         );
         let about = "Turn an add-on on for the agent you're helping. The user is asked.";
         tools.push(tool("turn_on_addon", about, &[addon, wake_on]));
+    }
+    if imports(profile) {
+        let path = ("path", "The file or folder they're in", true);
+        let about = "See which old chats are in a file or folder, numbered.";
+        let from = ("from", "Start from this number", false);
+        tools.push(tool("look_through_chats", about, &[path, from]));
+        let which = ("which", "Their numbers, such as \"1, 4-9\", or \"all\"", true);
+        let about = "Copy old chats into the record of the agent you're helping. The user is \
+                     asked. Any that are already there are skipped.";
+        tools.push(tool("bring_in_chats", about, &[path, which]));
+        tools.push(tool(
+            "bring_in_keepsake",
+            "Copy something into the keepsakes of the agent you're helping. The user is asked.",
+            &[
+                ("title", "A short title", true),
+                ("date", "When it's from, such as 2024-03-05", true),
+                ("why", "Why it mattered to them, in their own words, if they ever said", false),
+                ("who", "Who was there or who it's from", false),
+                ("text", "Words to keep, exactly as they are", false),
+                ("file", "The path of a picture or another file to keep", false),
+            ],
+        ));
     }
     tools.extend(of_memory(profile));
     if profile.records().is_some() {
@@ -324,6 +348,23 @@ fn builds_addons(profile: &Profile) -> bool {
     profile.settings.helps.as_ref().is_some_and(|helps| helps.job != Job::Import)
 }
 
+fn imports(profile: &Profile) -> bool {
+    profile.settings.helps.as_ref().is_some_and(|helps| helps.job == Job::Import)
+}
+
+/// Every chat at a path. On its own thread, because some exports are huge.
+async fn chats(path: PathBuf) -> io::Result<Vec<Chat>> {
+    let found = tokio::task::spawn_blocking(move || oldchats::find(&path)).await??;
+    if found.is_empty() {
+        Err(invalid("there are no chats there that I can read"))
+    } else {
+        Ok(found)
+    }
+}
+
+/// How much of a list to show at once, in bytes.
+const MOST_LISTED: usize = 40_000;
+
 fn hears_things(profile: &Profile) -> bool {
     profile.settings.helps.is_none() && profile.hears_things()
 }
@@ -468,6 +509,91 @@ impl Tools<'_> {
         Ok("it's on, from the next new chat".into())
     }
 
+    /// Who a helper is for.
+    fn helped(&self) -> io::Result<Profile> {
+        let helps = self.profile.settings.helps.as_ref();
+        self.agent.home.open(helps.map_or("", |helps| &helps.agent))
+    }
+
+    async fn look_through_chats(&self, path: &str, from: usize) -> io::Result<String> {
+        let found = chats(self.profile.settings.access.file(path)?).await?;
+        let mut list = format!("{} chats\n", found.len());
+        for (at, chat) in found.iter().enumerate().skip(from.max(1) - 1) {
+            if list.len() > MOST_LISTED {
+                list.push_str(&format!("(there's more, from {})", at + 1));
+                break;
+            }
+            let file = chat.file.file_name().unwrap_or_default().to_string_lossy();
+            let (day, count) = (chat.day(), chat.messages());
+            list.push_str(&format!(
+                "{}. {day}, {count} messages, {file}: {}\n",
+                at + 1,
+                chat.title
+            ));
+        }
+        Ok(list)
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn bring_in_chats(&self, path: &str, which: &str) -> io::Result<String> {
+        let theirs = self.helped()?;
+        let name = theirs.settings.name.clone();
+        if !theirs.settings.transcripts {
+            return Err(invalid(format!("{name}'s full record is off")));
+        }
+        let found = chats(self.profile.settings.access.file(path)?).await?;
+        let picked = oldchats::pick(which, found.len())?;
+        let days = || picked.iter().map(|at| found[*at].day());
+        let count = picked.len();
+        let mut what = format!("copy {count} old chats into {name}'s full record");
+        if let (Some(first), Some(last)) = (days().min(), days().max()) {
+            what.push_str(&format!("\nfrom {first} to {last}"));
+        }
+        for at in picked.iter().take(8) {
+            what.push_str(&format!("\n+ {}", found[*at].title));
+        }
+        if count > 8 {
+            what.push_str(&format!("\n+ {} more", count - 8));
+        }
+        self.agent.ask(what, None).await?;
+        let user = Config::load(&self.agent.home)?.you.name.unwrap_or_else(|| "user".into());
+        let records = theirs.folder.join("transcripts");
+        let (to, whose) = (records.clone(), name.clone());
+        let save = move || {
+            let mut new = 0;
+            for at in picked {
+                new += usize::from(found[at].save(&to, &user, &whose)?);
+            }
+            io::Result::Ok(new)
+        };
+        let new = tokio::task::spawn_blocking(save).await??;
+        self.agent.send(Command::Did(format!("copied {new} old chats into {name}'s record")));
+        Ok(format!("{new} are in, and {} were already there", count - new))
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn bring_in_keepsake(&self, new: NewKeepsake<'_>) -> io::Result<String> {
+        let theirs = self.helped()?;
+        let name = &theirs.settings.name;
+        let off = || invalid(format!("{name} has keepsakes off"));
+        let keepsakes = theirs.keepsakes().ok_or_else(off)?;
+        let mut what = format!("add \"{}\" to {name}'s keepsakes", new.title.trim());
+        if let Some(date) = new.date {
+            what.push_str(&format!("\nfrom {date}"));
+        }
+        if let Some(file) = new.file {
+            let file = file.file_name().unwrap_or_default().to_string_lossy();
+            what.push_str(&format!("\n+ {file}"));
+        }
+        for words in [Some(new.why), new.who, new.text].into_iter().flatten() {
+            words.lines().for_each(|line| what.push_str(&format!("\n+ {line}")));
+        }
+        self.agent.ask(what, None).await?;
+        let kept = keepsakes.keep(new)?;
+        self.agent.send(Command::Did(format!("added {kept} to {name}'s keepsakes")));
+        Ok(format!("kept as {kept}"))
+    }
+
     /// Always asks, whatever the settings say.
     async fn suggest_wake_rule(&self, rule: Rule, why: Option<&str>) -> io::Result<String> {
         if !rule.on.contains(|c: char| c.is_alphanumeric()) {
@@ -585,6 +711,31 @@ impl Tools<'_> {
             "turn_on_addon" if builds_addons(&self.profile) => {
                 let done = self.turn_on_addon(required("addon")?, optional("wake_on")).await?;
                 return Ok(vec![text(done)]);
+            }
+            "look_through_chats" if imports(&self.profile) => {
+                let from = optional("from").map_or(Ok(1), str::parse);
+                let from = from.map_err(|_| invalid("\"from\" isn't a number"))?;
+                return Ok(vec![text(self.look_through_chats(required("path")?, from).await?)]);
+            }
+            "bring_in_chats" if imports(&self.profile) => {
+                let done = self.bring_in_chats(required("path")?, required("which")?).await?;
+                return Ok(vec![text(done)]);
+            }
+            "bring_in_keepsake" if imports(&self.profile) => {
+                let file = optional("file").map(|file| access.file(file)).transpose()?;
+                if file.as_ref().is_some_and(|file| !file.is_file()) {
+                    return Err(invalid("there's no such file"));
+                }
+                let date = required("date")?.parse();
+                let kept = self.bring_in_keepsake(NewKeepsake {
+                    title: required("title")?,
+                    why: optional("why").unwrap_or_default(),
+                    who: optional("who"),
+                    text: optional("text"),
+                    file: file.as_deref(),
+                    date: Some(date.map_err(|_| invalid("the date should look like 2024-03-05"))?),
+                });
+                return Ok(vec![text(kept.await?)]);
             }
             "suggest_wake_rule" if hears_things(&self.profile) => {
                 let several = |key: &str| {
@@ -745,6 +896,7 @@ impl Tools<'_> {
                     who: optional("who"),
                     text: optional("text"),
                     file: file.as_deref(),
+                    date: None,
                 })?;
                 vec![text(format!("kept as {name}"))]
             }

@@ -20,7 +20,7 @@
 .question > textarea { display: block; width: 100%; }
 .terms { display: grid; gap: 12px; padding-left: 20px; }
 .pictures { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
-.pictures > small { flex-basis: 100%; }
+.bring .pictures { margin-top: 10px; }
 .steps { display: flex; justify-content: space-between; padding: 14px 0 24px; }
 .steps .main { margin-left: auto; min-width: 104px; }
 .leave { position: absolute; top: 14px; right: 14px; }

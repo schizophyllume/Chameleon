@@ -15,6 +15,7 @@ use chameleon_core::heartbeat::Heartbeat;
 use chameleon_core::helpers::{Helps, Job};
 use chameleon_core::instructions::{self, By, Changes, Part as Told};
 use chameleon_core::missed::Missed;
+use chameleon_core::oldchats::is_old;
 use chameleon_core::profile::{
     Cache, EngineSettings, ExactModel, Home, MemoryStyle, NewAgent, Own, Profile, Setting,
     Settings, picture_type,
@@ -75,6 +76,7 @@ struct Card {
     memory: Option<MemoryStyle>,
     transcripts: bool,
     private_transcripts: bool,
+    keepsakes: bool,
     background_review: bool,
     can_edit_self: bool,
     addons: Vec<String>,
@@ -168,6 +170,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     memory: Some(settings.memory),
                     transcripts: settings.transcripts,
                     private_transcripts: settings.private_transcripts,
+                    keepsakes: settings.keepsakes,
                     addons: settings.addons,
                     addon_names,
                     memory_addon: memory_addon.map(|addon| addon.about.name),
@@ -193,6 +196,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                 memory: None,
                 transcripts: false,
                 private_transcripts: false,
+                keepsakes: false,
                 background_review: false,
                 can_edit_self: false,
                 pronouns: None,
@@ -610,6 +614,12 @@ async fn add_extra(app: State<'_, App>, folder: PathBuf) -> Result<Vec<Added>> {
     app.home.add(&folder).map_err(words)
 }
 
+/// Says no to a zip that can't be unpacked before anyone's made.
+#[tauri::command]
+async fn check_zip(file: PathBuf) -> Result<()> {
+    chameleon_core::unzip::check(&file).map_err(words)
+}
+
 /// Makes a helper and returns their ID.
 #[tauri::command]
 async fn make_helper(
@@ -704,7 +714,9 @@ fn newest(folder: PathBuf) -> io::Result<Vec<serde_json::Value>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         names => names?,
     };
-    let Some(name) = names.into_iter().filter(|name| name.ends_with(".jsonl")).max() else {
+    let Some(name) =
+        names.into_iter().filter(|name| name.ends_with(".jsonl") && !is_old(name)).max()
+    else {
         return Ok(vec![]);
     };
     let text = fs::read_to_string(folder.join(name))?;
@@ -773,6 +785,7 @@ fn main() {
             read_persona,
             extras,
             add_extra,
+            check_zip,
             make_helper,
             remove_helper,
             delete,

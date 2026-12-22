@@ -162,13 +162,12 @@ In the window it's a wizard with one question per page. The choices that shape a
 3. What they run on, and the address or key if it needs one
 4. Which model, from the engine's own list. Typing a name is only for models that aren't listed.
 5. What they can touch: a container, everything, or trust; commands; ask first never, for risky ones, or always
-6. Name, pronouns and picture. The name and pronouns can be left for them to choose; their folder keeps the name it started with (`new-agent`).
-7. Personality: written, from a file, or blank, and whether they can edit it and their pronouns (on by default). A helper can bring memories from another app.
-8. Add-ons and skills
-9. Heartbeat
-10. What else can wake them
-11. What they're told
-12. A page with every answer, where each one can be changed
+6. Who they are: name, pronouns, picture and personality (written, from a file, or blank), and whether they can edit it and their pronouns (on by default). The name and pronouns can be left for them to choose; their folder keeps the name it started with (`new-agent`). A helper can bring old notes, chats and keepsakes from another app, from a folder or a zip.
+7. Add-ons and skills
+8. Heartbeat
+9. What else can wake them
+10. What they're told
+11. A page with every answer, where each one can be changed
 
 If something needs installing or signing in to, a page for it comes right after the choice that needs it.
 
@@ -192,7 +191,7 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 - Each part is a separate program, so one crashing can't take down an agent.
 - *Planned:* panels, themes, settings and secrets.
 
-**Helpers** are ordinary agents with one job and their own instructions in [helpers/](helpers): build a memory, make an add-on, or import memories. Pointed at another open-source project, they check its licence first. They always ask before each change and before turning something on.
+**Helpers** are ordinary agents with one job and their own instructions in [helpers/](helpers): build a memory, make an add-on, or import from another app. Pointed at another open-source project, they check its licence first. They always ask before each change and before turning something on.
 
 ## GUI (Tauri: Rust behind, web UI in front)
 - **Theme:** one file with colours, corner radius, fonts and text size.

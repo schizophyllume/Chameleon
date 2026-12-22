@@ -59,6 +59,11 @@ impl Home {
         self.0.join("profiles")
     }
 
+    /// Where someone's folder is, or would be.
+    pub fn folder_of(&self, name: &str) -> PathBuf {
+        self.profiles().join(files::slug(name))
+    }
+
     /// Whether the questions that are only asked once have been.
     pub fn is_set_up(&self) -> bool {
         self.0.join("config.toml").exists()

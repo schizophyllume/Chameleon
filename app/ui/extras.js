@@ -186,5 +186,37 @@ export function askHelper(job, agent, label, problem) {
   return make("div", "stack", start, ask);
 }
 
-/** Picks a folder from another app, for a helper to bring memories in from. */
-export const pickSource = () => window.__TAURI__.dialog.open({ directory: true });
+/** The first thing an import helper is told. */
+export const BRING = "Bring their old notes, chats and keepsakes in, please.";
+
+/** Whether they have anywhere to put things from another app. */
+export const canBring = ({ memory, transcripts, keepsakes }) => memory !== "none" || transcripts || keepsakes;
+
+export const fileName = (path) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+
+/** Picks what to bring in from another app. `chosen` is the path so far, if it's shown until later. */
+export function bringFields(chosen, changed, problem) {
+  const picks = make("div", "pictures");
+  const set = (path) => {
+    chosen = path;
+    draw();
+    return changed(path);
+  };
+  const pick = (picture, name, options) => button("quiet-button", async () => {
+    try {
+      const path = await window.__TAURI__.dialog.open(options);
+      if (!path) return;
+      if (!options.directory) await invoke("check_zip", { file: path });
+      problem("");
+      await set(path);
+    } catch (error) {
+      problem(error);
+    }
+  }, icon(picture), name);
+  const draw = () => picks.replaceChildren(...(chosen
+    ? [make("span", "given", icon("folder"), fileName(chosen), iconButton("close", "Don't bring it in", () => set(null)))]
+    : [pick("folder", "Folder", { directory: true }), pick("archive", "Zip file", { filters: [{ name: "Zip files", extensions: ["zip"] }] })]));
+  draw();
+  return make("div", "bring", make("b", "", refer("Bring their memories")),
+    make("small", "", refer("Their old notes, chats and keepsakes from another app, in a folder or a zip. A helper goes through it and asks before copying anything in.")), picks);
+}

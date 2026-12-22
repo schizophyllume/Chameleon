@@ -2,7 +2,7 @@
 // in place of the panel, and choosing goes back.
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, field, heartbeatFields, iconButton, invoke, make, modelChoices, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
-import { askHelper, extraFields, getHelp, openAgent, pickSource, wakeFields } from "./extras.js";
+import { askHelper, BRING, bringFields, canBring, extraFields, getHelp, openAgent, wakeFields } from "./extras.js";
 import { refer } from "./say.js";
 import { updateOffer } from "./setup.js";
 import { isReviewed, reviewToggle, sayPrivate, toldFields } from "./told.js";
@@ -52,15 +52,9 @@ const EDITORS = {
   },
   memory: (agent, save, problem) => [
     ...(agent.transcripts ? [toggle("Keep the record private", refer(sayPrivate(agent)), agent.private_transcripts, (on) => save("private_transcripts", on))] : []),
-    ...(agent.memory === "none" || agent.memory_addon ? [] : [reviewToggle(agent, (on) => save("background_review", on)), button("quiet-button", async () => {
-      try {
-        const source = await pickSource();
-        if (source) await getHelp("import", agent.id, "Bring their memories in, please.", source);
-      } catch (error) {
-        problem(error);
-      }
-    }, icon("folder"), "Bring memories from another app")]),
+    ...(agent.memory === "none" || agent.memory_addon ? [] : [reviewToggle(agent, (on) => save("background_review", on))]),
     askHelper("memory", agent.id, "Build a custom one", problem),
+    ...(canBring(agent) ? [bringFields(null, (source) => getHelp("import", agent.id, BRING, source), problem)] : []),
   ],
   extras(agent, save, problem) {
     let now = agent;
@@ -123,7 +117,7 @@ export function drawSide(agent, usage, saved) {
     wrong.hidden = true;
     const problem = (error) => {
       wrong.textContent = String(error);
-      wrong.hidden = false;
+      wrong.hidden = !error;
     };
     const save = async (set, to, more) => {
       try {

@@ -3,6 +3,7 @@
 //! Each one is a folder with a `note.md`, and maybe a `text.md` or a file.
 
 use crate::files::{self, invalid};
+use jiff::civil::Date;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -16,6 +17,8 @@ pub struct NewKeepsake<'a> {
     pub who: Option<&'a str>,
     pub text: Option<&'a str>,
     pub file: Option<&'a Path>,
+    /// Today, if it isn't an old one.
+    pub date: Option<Date>,
 }
 
 pub struct Keepsake {
@@ -35,8 +38,8 @@ impl Keepsakes {
         if title.is_empty() {
             return Err(invalid("a keepsake needs a title"));
         }
-        let today = jiff::ZonedDateTime::now().date();
-        let base = format!("{today}-{}", files::slug(&title));
+        let date = new.date.unwrap_or_else(|| jiff::ZonedDateTime::now().date());
+        let base = format!("{date}-{}", files::slug(&title));
         let base = base.trim_end_matches('-');
         fs::create_dir_all(&self.folder)?;
         let mut name = base.to_owned();
@@ -49,7 +52,7 @@ impl Keepsakes {
             number += 1;
         }
         let folder = self.folder.join(&name);
-        let result = write(&folder, &title, &today.to_string(), &new);
+        let result = write(&folder, &title, &date.to_string(), &new);
         if result.is_err() {
             // Only the folder made just now.
             let _ = fs::remove_dir_all(&folder);
@@ -95,7 +98,10 @@ fn write(folder: &Path, title: &str, date: &str, new: &NewKeepsake) -> io::Resul
     let who = new.who.map(|who| format!("- with: {who}\n")).unwrap_or_default();
     fs::write(
         folder.join("note.md"),
-        format!("# {title}\n\n- date: {date}\n{who}\n{}\n", new.why.trim()),
+        format!(
+            "{}\n",
+            format!("# {title}\n\n- date: {date}\n{who}\n{}", new.why.trim()).trim_end()
+        ),
     )
 }
 
@@ -115,6 +121,7 @@ mod tests {
             who: Some("Robin"),
             text: Some("we watched it"),
             file,
+            date: None,
         };
         let first = keepsakes.keep(new(Some(&picture))).unwrap();
         let second = keepsakes.keep(new(None)).unwrap();
@@ -125,7 +132,9 @@ mod tests {
         assert_eq!(kept.text.as_deref(), Some("we watched it\n"));
         assert!(kept.files[0].ends_with("moth.png"));
         assert!(keepsakes.open("../..").is_err());
+        let old = NewKeepsake { date: Some(jiff::civil::date(2023, 4, 5)), why: "", ..new(None) };
+        assert_eq!(keepsakes.keep(old).unwrap(), "2023-04-05-the-moth-at-the-window");
         assert!(keepsakes.keep(new(Some(Path::new("/nope.png")))).is_err());
-        assert_eq!(keepsakes.list().unwrap().len(), 2, "a failed one leaves nothing");
+        assert_eq!(keepsakes.list().unwrap().len(), 3, "a failed one leaves nothing");
     }
 }
