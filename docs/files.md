@@ -29,3 +29,5 @@ process = "Game.exe"           # only if the command opens something else and fi
 Turning a program off asks it to close, and makes it after 8 seconds. With `process`, that's everything of yours running under that name.
 
 You can read and edit all of it. API keys and add-ons' keys are in your system keyring, not here.
+
+On Linux, the window also adds itself to your app menu, so it has an icon: `applications/chameleon-app.desktop` and `icons/hicolor/scalable/apps/chameleon.svg` in `~/.local/share/`.

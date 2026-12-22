@@ -4,6 +4,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod addons;
+#[cfg(target_os = "linux")]
+mod launcher;
 mod projects;
 mod theme;
 
@@ -817,6 +819,10 @@ async fn save_theme(app: State<'_, App>, theme: Theme) -> Result<()> {
 
 fn main() {
     let home = Home::find().expect("couldn't find your home folder");
+    #[cfg(target_os = "linux")]
+    if let Err(error) = launcher::add() {
+        eprintln!("couldn't add Chameleon to the menu: {error}");
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
