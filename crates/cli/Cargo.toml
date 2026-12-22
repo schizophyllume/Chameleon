@@ -8,7 +8,10 @@ license.workspace = true
 chameleon-core = { path = "../core" }
 chameleon-daemon = { path = "../daemon" }
 chameleon-engine = { path = "../engine" }
+chameleon-discord = { path = "../../addons/discord" }
 chameleon-network = { path = "../../addons/network" }
+chameleon-x = { path = "../../addons/x" }
 rpassword = "7"
+serde_json = "1"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 which = "8"

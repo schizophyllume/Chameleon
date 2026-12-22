@@ -1,0 +1,15 @@
+[package]
+name = "chameleon-discord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chameleon-addon = { path = "../../crates/addon" }
+chameleon-core = { path = "../../crates/core" }
+serde_json = "1"
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+ureq = "3"
+
+[dev-dependencies]
+tempfile = "3"

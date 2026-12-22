@@ -1,47 +1,10 @@
-// Add-ons, skills, what wakes someone, and helpers.
+// What wakes someone, and helpers.
 import { icon } from "./icons.js";
 import { box, button, field, iconButton, invoke, make, toggle } from "./parts.js";
 import { refer } from "./say.js";
 
 /** Shows someone, and maybe says something to them first. */
 export const openAgent = (id, say) => dispatchEvent(new CustomEvent("open-agent", { detail: { id, say } }));
-
-/** Which add-ons and skills are on. `changed` gets `{ addons, skills }`, and `names` by ID. `more` goes at the end. */
-export function extraFields(chosen, changed, problem, ...more) {
-  const now = { addons: [...chosen.addons], skills: [...chosen.skills], names: {} };
-  const list = make("div", "stack");
-  const row = (kind, { id, name, about, commands = [], problem: broken }) => {
-    if (broken) return make("p", "wrong", `${name}: ${broken}`);
-    const made = toggle(name, about, now[kind].includes(id), (on) => {
-      now[kind] = on ? [...now[kind], id] : now[kind].filter((one) => one !== id);
-      changed(now);
-    });
-    // It isn't held in by a container, so say what's about to run.
-    if (commands.length) made.firstChild.append(make("small", "runs", `Runs as you: ${commands.join(", ")}`));
-    return made;
-  };
-  const draw = () => invoke("extras").then(({ addons, skills }) => {
-    for (const { id, name } of addons) now.names[id] = name;
-    list.replaceChildren(
-      ...(addons.length ? [make("h3", "", "Add-ons"), ...addons.map((addon) => row("addons", addon))] : []),
-      ...(skills.length ? [make("h3", "", "Skills"), ...skills.map((skill) => row("skills", { ...skill, name: skill.id }))] : []));
-  }, problem);
-  const add = button("add", async () => {
-    try {
-      const folder = await window.__TAURI__.dialog.open({ directory: true });
-      if (!folder) return;
-      for (const { kind, id } of await invoke("add_extra", { folder })) now[`${kind}s`].push(id);
-      await draw();
-      changed(now);
-    } catch (error) {
-      problem(error);
-    }
-  }, icon("folderPlus"), "Add from a folder");
-  draw();
-  return make("div", "stack", make("div", "kinds",
-    make("b", "", "Add-on"), make("span", "", refer("A small program that gives them something new: tools (an MCP server), messages from somewhere like Discord, or another kind of memory.")),
-    make("b", "", "Skill"), make("span", "", refer("Written instructions they read when they need them."))), list, add, ...more);
-}
 
 const SOONEST = { "": "Every time", "10m": "At most every 10 minutes", "1h": "At most every hour", "1d": "At most once a day" };
 const PAUSES = { "10s": "10 seconds of quiet", "30s": "30 seconds of quiet", "2m": "2 minutes of quiet", "10m": "10 minutes of quiet" };
@@ -127,9 +90,9 @@ export function wakeFields({ wake, missed }, addons, agent, changed, problem) {
     tell();
   });
   const draw = () => {
-    const shown = offered.map(({ on, name }) => {
+    const shown = offered.map(({ on, about, name }) => {
       const rule = rules.find((one) => one.on === on);
-      const row = toggle(on, name, Boolean(rule), (wanted) => {
+      const row = toggle(refer(about ?? on), name, Boolean(rule), (wanted) => {
         if (!wanted) return remove(rule);
         add(on);
         tell();
@@ -158,7 +121,7 @@ export function wakeFields({ wake, missed }, addons, agent, changed, problem) {
   draw();
   invoke("extras").then((extras) => {
     const on = extras.addons.filter((addon) => addons.includes(addon.id));
-    offered = on.flatMap((addon) => (addon.events ?? []).map((event) => ({ on: event, name: addon.name })));
+    offered = on.flatMap((addon) => addon.events.map((event) => ({ ...event, name: addon.name })));
     draw();
   }, problem);
   return make("div", "stack", list, button("add", () => {

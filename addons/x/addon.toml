@@ -1,0 +1,23 @@
+name = "X"
+about = "Connect your agent to an X account through the X developer API"
+connector = "chameleon addon run x connector"
+tools = "chameleon addon run x tools"
+setup = "chameleon addon run x setup"
+events = [{ on = "x.mention", about = "Someone mentions them or replies to them", wakes = true }]
+
+[[settings]]
+id = "client"
+name = "client ID"
+link = { name = "X's developer console", url = "https://console.x.com" }
+steps = [
+    "Sign in to the console with their X account, not yours. X charges less when an account reads its own mentions.",
+    "Add credit, and set a spending limit.",
+    "Create an app. In its sign-in settings, choose Native App with read and write, and the callback address http://127.0.0.1:47321/",
+    "Copy the app's Client ID.",
+]
+
+[[settings]]
+id = "account"
+name = "X account"
+kind = "sign-in"
+about = "Opens in your browser. Sign in there as them first, or copy the address into a private window."

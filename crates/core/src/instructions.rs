@@ -84,6 +84,12 @@ pub fn write(profile: &Profile, you: &You, told: &[(String, String)]) -> io::Res
     Ok(format!("{}\n", texts.join("\n\n")))
 }
 
+/// The part about what wakes them, or nothing.
+pub fn wakes(profile: &Profile) -> io::Result<String> {
+    let parts = parts(profile, "", &profile.prompt_changes()?, &You::default(), &[])?;
+    Ok(parts.into_iter().find(|part| part.id == "events").map(|part| part.text).unwrap_or_default())
+}
+
 /// Goes from what changes least to what changes most, so more of it stays cached.
 pub fn parts(
     profile: &Profile,
@@ -283,7 +289,8 @@ fn events(settings: &Settings) -> String {
     } else {
         text.push_str(
             "A message that starts with [Woken by ...] is something that happened. The user \
-             didn't write it. You're woken for:\n",
+             didn't write it. If there's nothing to say, just reply [silent] and nothing is sent. \
+             You're woken for:\n",
         );
         for rule in &settings.wake {
             text.push_str(&format!("- {}\n", rule.say()));

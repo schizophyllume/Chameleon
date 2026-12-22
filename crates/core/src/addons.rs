@@ -1,5 +1,6 @@
 //! Add-ons, in `~/chameleon/addons/<addon>/`. docs/addons.md says how to make one.
 
+use crate::answers::Asked;
 use crate::files::{self, invalid};
 use crate::profile::Home;
 use crate::skills::Skill;
@@ -8,16 +9,20 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 /// The files of the ones that come with Chameleon, by ID. They run as `chameleon addon run ID`.
-const OFFICIAL: [(&str, &[(&str, &str)]); 1] = [(
-    "network",
-    &[
-        ("addon.toml", include_str!("../../../addons/network/addon.toml")),
-        (
-            "skills/devices/SKILL.md",
-            include_str!("../../../addons/network/skills/devices/SKILL.md"),
-        ),
-    ],
-)];
+const OFFICIAL: [(&str, &[(&str, &str)]); 3] = [
+    ("discord", &[("addon.toml", include_str!("../../../addons/discord/addon.toml"))]),
+    ("x", &[("addon.toml", include_str!("../../../addons/x/addon.toml"))]),
+    (
+        "network",
+        &[
+            ("addon.toml", include_str!("../../../addons/network/addon.toml")),
+            (
+                "skills/devices/SKILL.md",
+                include_str!("../../../addons/network/skills/devices/SKILL.md"),
+            ),
+        ],
+    ),
+];
 
 pub fn official(id: &str) -> bool {
     OFFICIAL.iter().any(|(known, _)| *known == id)
@@ -31,9 +36,17 @@ pub struct About {
     pub about: String,
     /// What it can wake an agent for, such as `discord.mention`.
     #[serde(default)]
-    pub events: Vec<String>,
+    pub events: Vec<Happening>,
+    /// What it needs from the user.
+    #[serde(default)]
+    pub settings: Vec<Asked>,
+    /// Checks the settings before they're saved, finds options, and signs in.
+    pub setup: Option<String>,
     /// Keeps running, prints events and reads replies.
     pub connector: Option<String>,
+    /// Whether the connector wants to know when a reply is on its way, to show it.
+    #[serde(default)]
+    pub shows_replying: bool,
     /// An MCP server.
     pub tools: Option<String>,
     /// Runs before each new chat. What it prints is part of what the agent is told.
@@ -43,6 +56,37 @@ pub struct About {
     /// Whether it's their memory, in place of the built-in one.
     #[serde(default)]
     pub replaces_memory: bool,
+}
+
+/// Something it can wake an agent for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Written")]
+pub struct Happening {
+    pub on: String,
+    pub about: Option<String>,
+    /// Whether turning the add-on on suggests it.
+    pub wakes: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Written {
+    Name(String),
+    Whole {
+        on: String,
+        about: Option<String>,
+        #[serde(default)]
+        wakes: bool,
+    },
+}
+
+impl From<Written> for Happening {
+    fn from(written: Written) -> Happening {
+        match written {
+            Written::Name(on) => Happening { on, about: None, wakes: false },
+            Written::Whole { on, about, wakes } => Happening { on, about, wakes },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -62,6 +106,7 @@ impl Addon {
         if about.name.trim().is_empty() {
             return Err(explain("it needs a name".into()));
         }
+        about.settings.iter().try_for_each(Asked::check).map_err(explain)?;
         let id = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(Addon { id, folder, about })
     }
@@ -72,8 +117,8 @@ impl Addon {
 
     /// The commands it runs, for the user to see before they turn it on.
     pub fn commands(&self) -> Vec<&str> {
-        let About { connector, tools, start, after, .. } = &self.about;
-        [connector, tools, start, after].into_iter().flatten().map(String::as_str).collect()
+        let About { connector, tools, start, after, setup, .. } = &self.about;
+        [connector, tools, start, after, setup].into_iter().flatten().map(String::as_str).collect()
     }
 }
 

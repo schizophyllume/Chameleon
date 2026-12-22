@@ -3,6 +3,7 @@
 pub mod access;
 pub mod added;
 pub mod addons;
+pub mod answers;
 pub mod config;
 pub mod files;
 pub mod heartbeat;

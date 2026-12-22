@@ -99,6 +99,24 @@ impl Session {
         self.apply(step);
     }
 
+    pub fn can_join(&self) -> bool {
+        self.protocol.can_join()
+    }
+
+    pub fn can_cut(&self) -> bool {
+        self.protocol.can_cut()
+    }
+
+    pub fn asks_again(&self) -> bool {
+        self.protocol.asks_again()
+    }
+
+    /// See [`Protocol::join`].
+    pub fn join(&mut self, message: &Message, cut: bool) {
+        let step = self.protocol.join(message, cut);
+        self.apply(step);
+    }
+
     pub fn stop(&mut self) {
         let step = self.protocol.stop();
         self.apply(step);

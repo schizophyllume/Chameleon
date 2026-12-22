@@ -99,6 +99,7 @@ impl Home {
             keepsakes: false,
             cache: Cache::default(),
             addons: vec![],
+            addon_settings: Default::default(),
             skills: vec![],
             tools_off: vec![],
             missed: Missed::Drop,

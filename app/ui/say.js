@@ -31,7 +31,7 @@ const PRONOUNS = {
 /** What each verb after "they" turns into. One that isn't here stays the same, so add any that a new sentence needs. */
 const VERBS = {
   are: "is", "aren't": "isn't", have: "has", "haven't": "hasn't", do: "does", "don't": "doesn't",
-  choose: "chooses", keep: "keeps", need: "needs", run: "runs", search: "searches", see: "sees", want: "wants",
+  choose: "chooses", hear: "hears", keep: "keeps", need: "needs", read: "reads", run: "runs", search: "searches", see: "sees", want: "wants",
 };
 
 /** The five forms, or null for "they". */
@@ -57,7 +57,7 @@ export function refer(text, pronouns) {
   const like = (old, word) => (/^[A-Z]/.test(old) ? word[0].toUpperCase() + word.slice(1) : word);
   return text
     .replace(/\b(are|aren't|have|haven't|do|don't|can|could|should|will) (they)\b/gi, (_, verb) => `${like(verb, VERBS[verb.toLowerCase()] ?? verb)} ${they}`)
-    .replace(/\b(they)('re|'ve)?\b( always| never)?(?: ([a-z']+))?/gi, (_, old, short, often = "", verb) =>
+    .replace(/\b(they)('re|'ve)?\b( always| never| only)?(?: ([a-z']+))?/gi, (_, old, short, often = "", verb) =>
       like(old, they) + (short ? "'s" : "") + often + (verb ? ` ${short ? verb : VERBS[verb] ?? verb}` : ""))
     .replace(/\b(themselves|theirs|their|them)\b/gi, (old) => like(old, { themselves, theirs, their, them }[old.toLowerCase()]));
 }

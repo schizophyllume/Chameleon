@@ -1,3 +1,4 @@
+mod addon;
 mod chat;
 mod service;
 mod setup;
@@ -32,6 +33,7 @@ Chameleon: a small home for your agents.
   chameleon programs on NAME (or off)
   chameleon wake NAME WHAT   tell one something happened, such as door.rang
       TEXT --from WHO --id ID  (all optional)
+  chameleon addon on NAME ADDON  turn one on, such as discord, x or network
   chameleon addon add FOLDER add an add-on or skills from a folder
   chameleon addon try FOLDER run every part of an add-on once
   chameleon install PART     claude, codex, antigravity, pi or container
@@ -99,10 +101,13 @@ async fn run() -> Result<()> {
         ["sleep", name] => sleep(&Home::find()?, name, true),
         ["wake", name] => sleep(&Home::find()?, name, false),
         ["wake", agent, on, rest @ ..] => wake(&Home::find()?, agent, on, rest).await,
+        ["addon", "on", agent, id] => addon::turn_on(&Home::find()?, agent, id).await,
         ["addon", "add", folder] => {
             for added in Home::find()?.add(&setup::file_path(folder))? {
                 let (Added::Addon { id } | Added::Skill { id }) = added;
-                println!("Added {id}. Turn it on for someone in the window, or in profile.toml.");
+                println!(
+                    "Added {id}. Turn it on for someone in the window, or with: chameleon addon on NAME {id}"
+                );
             }
             Ok(())
         }
@@ -129,6 +134,14 @@ async fn run() -> Result<()> {
         // The rest are for Chameleon itself, and the add-ons that come with it.
         ["addon", "run", "network"] => {
             Ok(tokio::task::spawn_blocking(chameleon_network::run).await??)
+        }
+        ["addon", "run", "discord", part] => {
+            let part = part.to_string();
+            Ok(tokio::task::spawn_blocking(move || chameleon_discord::run(&part)).await??)
+        }
+        ["addon", "run", "x", part] => {
+            let part = part.to_string();
+            Ok(tokio::task::spawn_blocking(move || chameleon_x::run(&part)).await??)
         }
         ["daemon"] => Ok(chameleon_daemon::run(Home::find()?).await?),
         ["daemon", home] => Ok(chameleon_daemon::run(Home::at(home)).await?),

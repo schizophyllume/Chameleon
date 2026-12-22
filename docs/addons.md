@@ -7,11 +7,13 @@ name = "Doorbell"
 about = "Tells them when someone's at the door"
 
 # All of these are optional.
-events = ["doorbell.rang"]     # what it can wake an agent for
+events = ["doorbell.rang"]     # what it can wake an agent for, see Connectors
 connector = "python3 watch.py" # keeps running: prints events, reads replies
 tools = "python3 tools.py"     # an MCP server, over stdin and stdout
+shows_replying = false         # see Connectors
 start = "python3 recall.py"    # runs before each new chat; the agent is told what it prints
 after = "python3 save.py"      # runs after each reply, and reads it
+setup = "python3 setup.py"     # checks the settings, see Settings
 replaces_memory = false        # true turns off the built-in memory
 ```
 
@@ -27,8 +29,54 @@ In the add-on's folder, with bash (PowerShell on Windows), **as the user, with e
 - `CHAMELEON_AGENT`: the agent's ID
 - `CHAMELEON_DATA`: a folder to keep this agent's data in. Never write in the add-on's own folder.
 - `CHAMELEON_MEMORY`: the agent's memory folder
+- `SETTING_...`: what the user answered, see Settings
 
-What they print to stderr goes to `~/chameleon/run/AGENT/ADDON.log`.
+What they print to stderr goes to `~/chameleon/run/AGENT/ADDON.log`. If a command fails, the user sees the last line.
+
+## Settings
+What the user has to fill in before it runs. Each agent has their own answers.
+```toml
+[[settings]]
+id = "key"                     # reaches the commands as SETTING_KEY
+name = "bell key"
+kind = "secret"
+about = "It's on the back."    # optional, like everything below
+steps = ["Open the bell.", "Copy the key."]
+link = { name = "The bell's website", url = "https://example.com" }
+optional = false
+
+[[settings]]
+id = "tone"
+name = "Tone"
+kind = "choice"                # the first is what it is until they pick
+choices = [{ id = "ding", name = "Ding" }, { id = "dong", name = "Dong" }]
+```
+
+| `kind` | |
+|---|---|
+| `text` | the usual |
+| `secret` | kept in the system keyring |
+| `sign-in` | a button that runs `setup`; what it gets is a secret |
+| `choice` | one of `choices` |
+| `pick` | any number of the options `setup` finds, one on each line |
+
+Agents aren't shown secrets, but one who can run commands as the user could get at the keyring.
+
+`setup` runs while the user is filling them in, with what they have so far, and has a minute. It prints any of these, one JSON object per line, and fails with the reason on stderr:
+```json
+{"says": "Connected to the front door"}
+{"note": "Its battery is low."}
+{"link": {"name": "Add another door", "url": "https://example.com/add"}}
+{"options": {"doors": [{"id": "1", "name": "Front", "group": "Home"}]}}
+{"you": {"id": "42", "name": "Robin"}}
+```
+`you` is who the user is there, as in `from`. With it, they can choose that only they wake the agent.
+
+When a `sign-in` button is pressed, `SIGN_IN` is that setting's ID and it has ten minutes. It prints an address for the user to open, waits, then prints the login:
+```json
+{"open": "https://example.com/login"}
+{"answer": {"account": "the login"}}
+```
 
 ## Connectors
 Print one JSON object per line for each thing that happens, and flush it:
@@ -37,11 +85,20 @@ Print one JSON object per line for each thing that happens, and flush it:
 ```
 Send everything, not only what should wake them: the user's rules decide, and the agent can see the rest later. Only `on` is required. `id` stops the same thing waking them twice. `from` should never change for the same person, because the user's rules match on it.
 
-With `reply_to`, the agent's reply comes back on stdin. Without it, only the user sees the reply. Events with the same `reply_to` are one conversation: if several are waiting, they arrive together and get one reply. So put the channel in it, not the message.
+With `reply_to`, the agent's reply comes back on stdin. Without it, only the user sees the reply. Events with the same `reply_to` are one conversation: if several are waiting, they arrive together and get one reply, and new ones join a reply that's still being written. So put the channel in it, not the message.
 ```json
 {"text": "Coming!", "to": {"door": "front"}}
 ```
-If a connector stops, it's started again after a wait, and the user sees why.
+A reply of `[silent]` never reaches you. With `shows_replying = true` in `addon.toml`, you also hear when a reply is on its way and when it isn't any more, for something like "typing...":
+```json
+{"replying": true, "to": {"door": "front"}}
+```
+If something goes wrong with a reply, print `{"problem": "why"}` and the user sees it. If a connector stops, it's started again after a wait, and the user sees why.
+
+An event can say what it is, and whether turning the add-on on suggests waking for it:
+```toml
+events = [{ on = "doorbell.rang", about = "Someone rings", wakes = true }]
+```
 
 Nothing wakes an agent until the user has a rule for it, in the window or in `profile.toml`:
 ```toml
@@ -63,7 +120,7 @@ chameleon wake AGENT doorbell.rang "Someone rang"
 ```
 
 ## `start` and `after`
-`start` has 30 seconds. If it fails, the chat doesn't start and the user sees its stderr.
+`start` has 30 seconds. If it fails, the chat doesn't start and the user sees its stderr. It also runs when the add-on is turned on during a chat.
 
 `after` has 2 minutes and gets one JSON object on stdin:
 ```json

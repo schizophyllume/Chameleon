@@ -7,6 +7,8 @@ use std::{fs, io};
 /// The environment variable that carries a key to pi, so it's never on disk.
 const KEY: &str = "CHAMELEON_MODEL_KEY";
 const ENDPOINT: &str = "chameleon-endpoint";
+/// Marks pi's answers to messages that joined a reply.
+const JOIN: &str = "join";
 
 #[derive(Debug, Clone)]
 pub enum Source {
@@ -108,6 +110,10 @@ pub struct Pi {
     sees_images: bool,
     usage: Usage,
     error: Option<String>,
+    /// How many messages joined the reply that pi hasn't answered for yet.
+    joining: usize,
+    /// Whether it has said something since it last used a tool.
+    spoke: bool,
 }
 
 impl Pi {
@@ -115,6 +121,20 @@ impl Pi {
         // An endpoint doesn't say what its model can see, so pi treats it as text only.
         let sees_images = matches!(source, Source::Provider { .. });
         Pi { sees_images, ..Pi::default() }
+    }
+
+    fn said(&self, message: &Message) -> (Value, Vec<Event>) {
+        let mut events = vec![];
+        if !self.sees_images && !message.images.is_empty() {
+            let notice = "this model gets the file's name, but can't see the picture";
+            events.push(Event::Notice(notice.into()));
+        }
+        let images = message.images.iter().filter(|_| self.sees_images);
+        let images = images
+            .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
+        let images: Vec<Value> = images.collect();
+        let send = json!({"type": "prompt", "message": message.text, "images": images});
+        (send, events)
     }
 
     fn finish(&mut self) -> Step {
@@ -131,24 +151,41 @@ impl Protocol for Pi {
     fn prompt(&mut self, message: &Message) -> Step {
         self.usage = Usage::default();
         self.error = None;
-        let mut events = vec![];
-        if !self.sees_images && !message.images.is_empty() {
-            let notice = "this model gets the file's name, but can't see the picture";
-            events.push(Event::Notice(notice.into()));
-        }
-        let images = message.images.iter().filter(|_| self.sees_images);
-        let images = images
-            .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
-        let images: Vec<Value> = images.collect();
-        let send = json!({"type": "prompt", "message": message.text, "images": images});
+        self.spoke = false;
+        let (send, events) = self.said(message);
+        Step { send: vec![send], events }
+    }
+
+    fn asks_again(&self) -> bool {
+        true
+    }
+
+    fn can_join(&self) -> bool {
+        true
+    }
+
+    /// pi reads it after what it's writing, or after the tool it's using.
+    fn join(&mut self, message: &Message, _cut: bool) -> Step {
+        let (mut send, events) = self.said(message);
+        // If the reply has just ended, this starts another.
+        send["streamingBehavior"] = "steer".into();
+        send["id"] = JOIN.into();
+        self.joining += 1;
         Step { send: vec![send], events }
     }
 
     fn stop(&mut self) -> Step {
-        Step::send(json!({"type": "abort"}))
+        // Otherwise it goes on with what joined.
+        Step {
+            send: vec![json!({"type": "clear_queue"}), json!({"type": "abort"})],
+            events: vec![],
+        }
     }
 
     fn receive(&mut self, message: &Value) -> Step {
+        if message["type"] == "response" && message["id"] == JOIN {
+            self.joining = self.joining.saturating_sub(1);
+        }
         match message["type"].as_str() {
             Some("response") if message["success"] == false => {
                 Step::event(Event::Failed(text(&message["error"])))
@@ -157,6 +194,7 @@ impl Protocol for Pi {
             // Nothing else follows a prompt that pi handled itself.
             Some("response") if message["data"]["disposition"] == "handled" => self.finish(),
             Some("message_update") if message["assistantMessageEvent"]["type"] == "text_delta" => {
+                self.spoke = true;
                 Step::event(Event::Text(text(&message["assistantMessageEvent"]["delta"])))
             }
             Some("message_end") if message["message"]["role"] == "assistant" => {
@@ -175,7 +213,19 @@ impl Protocol for Pi {
                 "trying again: {}",
                 text(&message["errorMessage"])
             ))),
-            Some("tool_execution_start") => Step::event(Event::Tool(text(&message["toolName"]))),
+            // Otherwise it runs into the last one.
+            Some("message_start") if message["message"]["role"] == "assistant" => {
+                match std::mem::take(&mut self.spoke) {
+                    true => Step::event(Event::Text("\n\n".into())),
+                    false => Step::default(),
+                }
+            }
+            Some("tool_execution_start") => {
+                self.spoke = false;
+                Step::event(Event::Tool(text(&message["toolName"])))
+            }
+            // Something that joined too late has started another.
+            Some("agent_settled") if self.joining > 0 => Step::default(),
             Some("agent_settled") => self.finish(),
             _ => Step::default(),
         }
@@ -200,6 +250,19 @@ mod tests {
             pi.receive(&json!({"type": "agent_settled"})).events,
             [Event::Usage(Usage { input: 15, cached: 10, output: 2 }), Event::Done]
         );
+    }
+
+    #[test]
+    fn a_message_joins_the_reply() {
+        let mut pi = Pi::default();
+        pi.prompt(&"hi".into());
+        let join = pi.join(&"wait".into(), false);
+        assert_eq!(join.send[0]["streamingBehavior"], "steer");
+        let settled = json!({"type": "agent_settled"});
+        assert!(pi.receive(&settled).events.is_empty(), "it starts another");
+        pi.receive(&json!({"type": "response", "id": "join", "success": true,
+            "data": {"disposition": "started"}}));
+        assert!(pi.receive(&settled).events.contains(&Event::Done));
     }
 
     #[test]

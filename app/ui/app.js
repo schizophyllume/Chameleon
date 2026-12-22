@@ -3,6 +3,7 @@ import { Chat, fileName } from "./chat.js";
 import { fitPanels } from "./edges.js";
 import { icon } from "./icons.js";
 import { button, face, iconButton, invoke, make } from "./parts.js";
+import { pastChats } from "./past.js";
 import { drawPrograms } from "./programs.js";
 import { addProject, drawProject, drawProjects, isAsking, openLast, projectChat, setProjects, setTools } from "./projects.js";
 import { loadWords, refer, say, speakOf } from "./say.js";
@@ -137,8 +138,9 @@ const fresh = iconButton("fresh", "Start a new chat", async () => {
   draw();
   $("words").focus();
 });
+const past = iconButton("past", "Past chats", () => pastChats(find(current), problem));
 const panel = iconButton("panel", "Show or hide the side panel", () => showSide($("side").hidden));
-$("header-buttons").append(fresh, panel);
+$("header-buttons").append(past, fresh, panel);
 
 const attach = iconButton("attach", "Give them a file", async () => {
   const talk = chat();
@@ -204,7 +206,7 @@ function drawFiles() {
 }
 
 function drawChat() {
-  fresh.hidden = tab === "projects";
+  fresh.hidden = past.hidden = tab === "projects";
   if (tab === "projects") {
     $("header-buttons").hidden = !chat();
     return drawProject();

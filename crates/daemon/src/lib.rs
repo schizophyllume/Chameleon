@@ -11,6 +11,7 @@ pub mod install;
 mod judge;
 mod models;
 mod programs;
+mod reload;
 mod review;
 mod server;
 mod shell;

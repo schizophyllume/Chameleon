@@ -2,6 +2,7 @@
 
 use crate::access::{Access, Ask, Reach};
 use crate::addons::Addon;
+use crate::answers::{self, Answer, Answers};
 use crate::config::Config;
 use crate::files::{self, invalid};
 use crate::helpers::Helps;
@@ -143,6 +144,9 @@ impl Home {
 impl Home {
     /// Deletes an agent for good. They have to be stopped first.
     pub fn delete(&self, agent: &Profile) -> io::Result<()> {
+        for answers in agent.settings.addon_settings.values() {
+            answers::forget_replaced(answers, &Answers::new())?;
+        }
         // Moved first, so nobody finds half an agent if this fails.
         let gone = self.profiles().join(format!(".gone-{}", agent.id()));
         remove(&gone)?;
@@ -209,6 +213,9 @@ pub struct Settings {
     /// Add-ons that are on for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addons: Vec<String>,
+    /// What the user answered each add-on, by its ID. Kept while it's off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub addon_settings: BTreeMap<String, Answers>,
     /// Tools the user turned off, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_off: Vec<String>,
@@ -308,6 +315,8 @@ pub enum Setting {
     Soul(String),
     PrivateTranscripts(bool),
     Addons(Vec<String>),
+    /// For the add-on with this ID. See [`Profile::answer`] for new secrets.
+    AddonSettings(String, Answers),
     Skills(Vec<String>),
     Wake(Vec<Rule>),
     Missed(Missed),
@@ -577,6 +586,22 @@ impl Profile {
             Setting::Addons(addons) => {
                 file["addons"] = toml_edit::value(toml_edit::Array::from_iter(addons));
             }
+            Setting::AddonSettings(addon, answers) => {
+                let mut table = toml_edit::Table::new();
+                for (id, answer) in answers {
+                    table[&id] = toml_edit::value(match answer {
+                        Answer::One(one) => toml_edit::Value::from(one),
+                        Answer::Many(all) => toml_edit::Array::from_iter(all).into(),
+                    });
+                }
+                let all = file.entry("addon_settings").or_insert_with(|| {
+                    let mut all = toml_edit::Table::new();
+                    all.set_implicit(true);
+                    all.into()
+                });
+                let all = all.as_table_like_mut().ok_or_else(|| invalid("that isn't a table"))?;
+                all.insert(&addon, table.into());
+            }
             Setting::Skills(skills) => {
                 file["skills"] = toml_edit::value(toml_edit::Array::from_iter(skills));
             }
@@ -706,6 +731,21 @@ impl Profile {
         self.settings.addons.iter().map(|id| home.addon(id)).collect()
     }
 
+    /// What the user answered an add-on.
+    pub fn answers(&self, addon: &str) -> Answers {
+        self.settings.addon_settings.get(addon).cloned().unwrap_or_default()
+    }
+
+    /// Saves answers to an add-on, with any new secrets in the keyring.
+    pub fn answer(&mut self, addon: &Addon, new: Answers) -> io::Result<()> {
+        let old = self.answers(&addon.id);
+        let new = addon.keep_secrets(addon.merge(&old, new))?;
+        let saved = self.change(Setting::AddonSettings(addon.id.clone(), new.clone()));
+        let (kept, gone) = if saved.is_ok() { (&new, &old) } else { (&old, &new) };
+        let forgotten = answers::forget_replaced(gone, kept);
+        saved.and(forgotten)
+    }
+
     fn home(&self) -> Home {
         let home = self.folder.parent().and_then(Path::parent);
         Home::at(home.unwrap_or(&self.folder))
@@ -770,21 +810,6 @@ impl Profile {
         self.folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    pub fn has_tools(&self) -> bool {
-        let settings = &self.settings;
-        settings.memory != MemoryStyle::None
-            || settings.keepsakes
-            || settings.access.any()
-            || settings.can_edit_self
-            || !settings.up_to_them.is_empty()
-            || !settings.addons.is_empty()
-            || !settings.skills.is_empty()
-            || settings.heartbeat.as_ref().is_some_and(|h| h.can_rewrite || h.can_choose_next)
-            || self.hears_things()
-            || self.records().is_some()
-            || settings.helps.is_some()
-    }
-
     /// An engine for a job beside the chat, such as background review, in a folder of its own.
     pub fn engine_for(
         &self,
@@ -821,7 +846,8 @@ impl Profile {
         let agent = Agent {
             instructions: instructions::write(self, &you, told)?,
             model: self.settings.engine.model().cloned(),
-            tools: self.has_tools().then_some(tools),
+            // Even if there are none yet, because more can come during a chat.
+            tools: Some(tools),
             long_cache: self.settings.cache == Cache::Long,
             cwd,
             scratch: run,
@@ -877,6 +903,7 @@ pub(crate) mod tests {
                 keepsakes: true,
                 cache: Cache::Long,
                 addons: vec![],
+                addon_settings: BTreeMap::new(),
                 skills: vec![],
                 tools_off: vec![],
                 missed: Missed::Keep,
@@ -979,6 +1006,13 @@ pub(crate) mod tests {
         let read = home.open("moth").unwrap().settings;
         assert_eq!((read.wake, read.skills), (rules, vec!["pots".into()]));
         assert_eq!(read.missed, Missed::Drop);
+        let doors = Answer::Many(vec!["a".into()]);
+        let answers =
+            Answers::from([("doors".into(), doors), ("b".into(), Answer::One("c".into()))]);
+        moth.change(Setting::AddonSettings("bell".into(), answers.clone())).unwrap();
+        moth.change(Setting::AddonSettings("mail".into(), Answers::new())).unwrap();
+        assert_eq!(home.open("moth").unwrap().answers("bell"), answers);
+        assert!(fs::read_to_string(&path).unwrap().contains("[addon_settings.bell]"));
         moth.change(Setting::Wake(vec![])).unwrap();
         assert!(home.open("moth").unwrap().settings.wake.is_empty());
 
@@ -1092,7 +1126,7 @@ pub(crate) mod tests {
         let profile = home.create(new).unwrap();
         assert_eq!(files::list(&profile.folder).unwrap(), ["SOUL.md", "profile.toml"]);
         let chat = profile.open_chat(&home, tools(), &[]).unwrap();
-        assert!(chat.agent.tools.is_none() && chat.transcript.is_none());
+        assert!(chat.transcript.is_none());
     }
 
     #[test]

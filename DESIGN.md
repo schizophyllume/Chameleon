@@ -102,7 +102,8 @@ at_most_every = "10m"   # events in between arrive together
 quiet = { from = "23:00", to = "08:00", except = ["friend@example.com"] }
 ```
 
-- Each conversation wakes them once, with everything that's waiting in it. If they're busy, that's when they're done. A rule can also wait until a burst goes quiet, for ten times that wait at most.
+- Each conversation wakes them once, with everything that's waiting in it. A rule can also wait until a burst goes quiet, for ten times that wait at most.
+- More from the same place joins the reply they're on, and so does what the user says in a chat with them. With Claude Code, what they were writing stops and they read it straight away, up to 3 times a reply so a busy channel can't keep them from finishing. If they're using a tool, or with Codex and pi, they read it as soon as that tool or reply is done. Antigravity has no way to do this, so there it waits. From anywhere else, it waits for its own turn, so an answer can't go to the wrong place.
 - Rules can have quiet hours, with people who still get through. What comes then wakes them after.
 - A rule about certain people comes before one about everyone.
 - The agent is told their rules when a chat starts, and which one woke them. They can suggest one, and it only counts if the user says yes.
@@ -115,7 +116,7 @@ Both are supported from the first release. Automatic builds that test both are *
 - **Secrets:** Secret Service on Linux, Credential Manager on Windows.
 - **Shell tool:** bash on Linux. PowerShell on Windows for now.
 - **Background daemon:** always runs as the user, because it needs their keyring and logins.
-  - Linux: systemd, OpenRC, dinit or runit (with turnstile). Anything else uses the desktop's autostart, which doesn't restart it after a crash.
+  - Linux: systemd, OpenRC, dinit or runit (with turnstile). Anything else uses the desktop's autostart, which doesn't restart it after a crash. Only systemd has been tried on a real system.
   - Windows: a startup entry, not a Windows service, which couldn't reach the user's logins.
 - **Paths:** always built in code from the user's home folder, never hardcoded.
 
@@ -192,8 +193,15 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 
 - They run as the user, outside any container. The user sees every command before turning one on.
 - Each part is a separate program, so one crashing can't take down an agent.
-- *Planned:* panels, themes, settings and secrets.
+- They can ask for settings. Answers are in `profile.toml`, and secrets in the keyring, with a new entry each time one is saved. The profile only names the entry, so it's safe to share, and two agents never use each other's.
+- An add-on's `setup` checks the answers while the user is still filling them in, and finds what there is to pick from, so nobody has to look up a channel's ID.
+- New tools and skills arrive with the next message, in the same chat ([reload.rs](crates/daemon/src/reload.rs)). Claude Code and pi ask for the tools again when they change. Codex and Antigravity only ask when a chat starts, so they have a tool that passes a call on to anything newer.
+- *Planned:* panels, themes, and a community list under Browse.
 - Official ones are built into `chameleon` and run as `chameleon addon run ID`, so there's nothing else to install. A folder with the same ID in `addons/` takes the place of one.
+
+**Discord** keeps one connection open and picks up where it left off if it drops. It shows "typing..." while a reply is on its way, except while a question waits for the user. What's said while Chameleon is off isn't fetched later, but they can read back. Files they send are checked against the folders they can use, because the add-on runs outside the container.
+
+**X** looks for mentions every two minutes, because being told about them needs a public server. X only charges for what's new. Its logins can be swapped once, so everything that uses one takes turns. An answer goes through the `post` tool, not as a reply: it's public, short and costs money, so it should be on purpose.
 
 **Network** has general tools (find, web request, raw message, wake a computer) and a skill for each brand's details. Every address is checked in the program itself: private ones only, not this computer, no redirects and no proxy. It doesn't check certificates, because devices sign their own.
 
@@ -209,18 +217,20 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 - **Asleep:** the user can put an agent to sleep instead of deleting them. They finish what they're saying, then nothing runs: no heartbeats, events, add-ons or background review. Everything stays on disk until the user wakes them.
 - **Monitors:** status, model, context size, cache hits, lifetime tokens, last error, next heartbeat. Shown where the engine reports them. Any setting shown there can be changed there.
 - **Cache time:** 1 hour by default, or 5 minutes. Works with Claude Code and API providers that support it. Codex, Antigravity and local servers decide for themselves, and the monitor says so.
+- **Past chats:** every chat with a record can be read again. They can't be carried on with, because the engines aren't asked to save them.
 - Agents keep running when the window is closed.
 
 ## Repo
 ```
 crates/
+  addon/      what the add-ons that come with Chameleon share
   core/       profiles, config, secrets, memory, keepsakes
   cli/        the `chameleon` command: setup and chat in the terminal
   engine/     shared engine interface, with one translator per engine
   daemon/     keeps agents running, heartbeats, events, add-ons, containers, installing
 app/          GUI: src/ is the window's Rust side, ui/ is the page
 addons/       the add-ons that come with Chameleon, off by default
-docs/         how to make an add-on, for people and helpers
+docs/         making add-ons, changing Chameleon, and where files are
 helpers/      what helpers, background review and the check for risky commands are told
 ```
 
@@ -238,8 +248,8 @@ helpers/      what helpers, background review and the check for risky commands a
 2. **Profiles + setup**, including memory, transcripts and keepsakes: done.
 3. **Daemon + access:** done on Linux with Claude Code and Codex. Agents keep running, have heartbeats, and work in a container if the user wants. Still to try on real systems: OpenRC, dinit, runit, desktop autostart and Windows.
 4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, a side panel where an agent's settings can be changed, switches for programs, and projects. Still to do: custom panels and buttons, links in messages, and trying it on Windows.
-5. **Add-ons + helpers**, including events that wake an agent: works on Linux with Claude Code. Still to do: settings and secrets for add-ons, which Discord needs.
-6. **Discord**, the first real test of the add-on system
+5. **Add-ons + helpers**, including events that wake an agent: works on Linux with Claude Code.
+6. **Discord and X:** done, and tried against pretend servers. Still to try with real accounts.
 7. **Public release**
 
 ## Licence

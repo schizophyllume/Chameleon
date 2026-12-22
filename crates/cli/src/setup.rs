@@ -125,6 +125,7 @@ pub fn run(home: &Home) -> Result<()> {
         keepsakes,
         cache: Cache::default(),
         addons: vec![],
+        addon_settings: Default::default(),
         skills: vec![],
         tools_off: vec![],
         missed: Default::default(),
@@ -323,7 +324,7 @@ fn read_line(prompt: &str) -> Result<String> {
 }
 
 /// Without a default, asks again until there's an answer.
-fn ask(question: &str, default: Option<&str>) -> Result<String> {
+pub fn ask(question: &str, default: Option<&str>) -> Result<String> {
     loop {
         println!("{question}");
         let shown = default.filter(|default| !default.is_empty());
@@ -336,12 +337,12 @@ fn ask(question: &str, default: Option<&str>) -> Result<String> {
     }
 }
 
-fn optional(question: &str) -> Result<Option<String>> {
+pub fn optional(question: &str) -> Result<Option<String>> {
     Ok(Some(ask(question, Some(""))?).filter(|answer| !answer.is_empty()))
 }
 
 /// Returns the position of the chosen option. The first is the default.
-fn choose(question: &str, options: &[&str]) -> Result<usize> {
+pub fn choose(question: &str, options: &[&str]) -> Result<usize> {
     println!("\n{question}");
     for (number, option) in options.iter().enumerate() {
         println!("  {}. {option}", number + 1);

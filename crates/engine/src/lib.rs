@@ -90,6 +90,22 @@ pub trait Protocol: Send {
     /// Stops the current reply. It still ends with [`Event::Done`] or [`Event::Failed`].
     fn stop(&mut self) -> Step;
     fn receive(&mut self, message: &Value) -> Step;
+    /// Whether it asks for the tools again when they've changed.
+    fn asks_again(&self) -> bool {
+        false
+    }
+    /// Whether a message can join a reply that's still going. Otherwise it has to wait.
+    fn can_join(&self) -> bool {
+        false
+    }
+    /// Whether what they're writing can be thrown away, so they read a message right now.
+    fn can_cut(&self) -> bool {
+        false
+    }
+    /// Adds a message to the current reply, which still ends once.
+    fn join(&mut self, _message: &Message, _cut: bool) -> Step {
+        Step::default()
+    }
     /// Answers an [`Event::Ask`].
     fn answer(&mut self, _id: &str, _allow: bool) -> Step {
         Step::default()
@@ -179,7 +195,7 @@ impl ToolServer {
 impl Engine {
     pub fn prepare(&self, agent: &Agent) -> io::Result<(Launch, Box<dyn Protocol>)> {
         Ok(match self {
-            Engine::Claude => (claude::launch(agent)?, Box::new(claude::Claude)),
+            Engine::Claude => (claude::launch(agent)?, Box::new(claude::Claude::default())),
             Engine::Codex => (codex::launch(agent), Box::new(codex::Codex::new(agent.clone()))),
             Engine::Antigravity => {
                 (acp::antigravity(agent), Box::new(acp::Acp::new(agent.clone())))

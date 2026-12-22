@@ -1,0 +1,39 @@
+name = "Discord"
+about = "Lets your agent talk to people through a Discord bot account"
+connector = "chameleon addon run discord connector"
+shows_replying = true
+tools = "chameleon addon run discord tools"
+setup = "chameleon addon run discord setup"
+events = [
+    { on = "discord.mention", about = "Someone mentions them", wakes = true },
+    { on = "discord.dm", about = "Someone sends them a DM", wakes = true },
+    { on = "discord.message", about = "Anything said in the channels you pick" },
+    { on = "discord.reaction", about = "Someone reacts to something they said" },
+]
+
+[[settings]]
+id = "token"
+name = "bot token"
+kind = "secret"
+link = { name = "Discord's developer page", url = "https://discord.com/developers/applications" }
+steps = [
+    "Make a New Application, with their name.",
+    "On its Bot page, turn on Message Content Intent. Without it, they only see messages that mention them, and DMs.",
+    "On the same page, press Reset Token and copy it.",
+]
+
+[[settings]]
+id = "channels"
+name = "Channels where they hear everything"
+about = "Mentions and DMs reach them from anywhere."
+kind = "pick"
+
+[[settings]]
+id = "bots"
+name = "Other bots"
+kind = "choice"
+choices = [
+    { id = "no", name = "Not heard" },
+    { id = "mention", name = "Heard in mentions and DMs" },
+    { id = "yes", name = "Heard like anyone" },
+]

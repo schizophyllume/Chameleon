@@ -19,6 +19,7 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
         "--output-format=stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--no-session-persistence",
         "--strict-mcp-config",
         "--permission-prompts=none",
@@ -74,7 +75,35 @@ fn hooks() -> Value {
     json!({"PreToolUse": hook, "PermissionDenied": hook, "PermissionRequest": hook})
 }
 
-pub struct Claude;
+#[derive(Default)]
+pub struct Claude {
+    /// Messages that joined the reply and haven't been read yet, by ID.
+    joined: Vec<String>,
+    last_id: u64,
+    /// How many tools are running.
+    tools: usize,
+    /// Whether what's being written was thrown away.
+    cutting: bool,
+    stopping: bool,
+    /// Whether a joined message is about to start again what was stopped.
+    stop_again: bool,
+    usage: Usage,
+}
+
+fn said(message: &Message) -> Value {
+    let images = message.images.iter().map(|image| {
+        json!({"type": "image", "source":
+            {"type": "base64", "media_type": image.mime, "data": image.data}})
+    });
+    let content: Vec<Value> =
+        images.chain([json!({"type": "text", "text": message.text})]).collect();
+    json!({"type": "user", "message": {"role": "user", "content": content}})
+}
+
+fn interrupt() -> Step {
+    Step::send(json!({"type": "control_request", "request_id": "stop",
+        "request": {"subtype": "interrupt"}}))
+}
 
 impl Protocol for Claude {
     fn start(&mut self) -> Step {
@@ -83,18 +112,37 @@ impl Protocol for Claude {
     }
 
     fn prompt(&mut self, message: &Message) -> Step {
-        let images = message.images.iter().map(|image| {
-            json!({"type": "image", "source":
-                {"type": "base64", "media_type": image.mime, "data": image.data}})
-        });
-        let content: Vec<Value> =
-            images.chain([json!({"type": "text", "text": message.text})]).collect();
-        Step::send(json!({"type": "user", "message": {"role": "user", "content": content}}))
+        *self = Claude { last_id: self.last_id, ..Claude::default() };
+        Step::send(said(message))
+    }
+
+    fn asks_again(&self) -> bool {
+        true
+    }
+
+    fn can_join(&self) -> bool {
+        true
+    }
+
+    fn can_cut(&self) -> bool {
+        // Stopping a tool halfway could leave a mess, and it's read as soon as the tool is done.
+        self.tools == 0 && self.joined.is_empty()
+    }
+
+    fn join(&mut self, message: &Message, cut: bool) -> Step {
+        self.last_id += 1;
+        let id = format!("00000000-0000-4000-8000-{:012x}", self.last_id);
+        self.cutting |= cut;
+        let mut send = said(message);
+        send["uuid"] = id.clone().into();
+        send["priority"] = if cut { "now" } else { "next" }.into();
+        self.joined.push(id);
+        Step::send(send)
     }
 
     fn stop(&mut self) -> Step {
-        Step::send(json!({"type": "control_request", "request_id": "stop",
-            "request": {"subtype": "interrupt"}}))
+        self.stopping = true;
+        interrupt()
     }
 
     fn receive(&mut self, message: &Value) -> Step {
@@ -105,13 +153,30 @@ impl Protocol for Claude {
         match message["type"].as_str() {
             Some("stream_event") => {
                 let delta = &message["event"]["delta"];
-                if delta["type"] == "text_delta" {
+                if delta["type"] == "text_delta" && !self.cutting {
                     return Step::event(Event::Text(text(&delta["text"])));
                 }
                 let block = &message["event"]["content_block"];
                 if block["type"] == "tool_use" {
+                    self.tools += 1;
                     return Step::event(Event::Tool(text(&block["name"])));
                 }
+                Step::default()
+            }
+            // It repeats each message once it's been read.
+            Some("user") if message["isReplay"] == true => {
+                let id = message["uuid"].as_str().unwrap_or_default();
+                let before = self.joined.len();
+                self.joined.retain(|one| one != id);
+                match self.stop_again && self.joined.len() < before {
+                    true => interrupt(),
+                    false => Step::default(),
+                }
+            }
+            Some("user") => {
+                let parts = message["message"]["content"].as_array().into_iter().flatten();
+                let done = parts.filter(|part| part["type"] == "tool_result").count();
+                self.tools = self.tools.saturating_sub(done);
                 Step::default()
             }
             Some("system") if message["subtype"] == "init" => match message["model"].as_str() {
@@ -121,31 +186,33 @@ impl Protocol for Claude {
             Some("system") if message["subtype"] == "api_retry" => {
                 Step::event(Event::Notice("Claude Code hit an error and is trying again".into()))
             }
-            Some("result") => {
-                let usage = &message["usage"];
-                let cached = count(&usage["cache_read_input_tokens"]);
-                let end = if message["is_error"] == true {
-                    let reason = message["result"].as_str().map(String::from);
-                    Event::Failed(reason.unwrap_or_else(|| message["errors"].to_string()))
-                } else {
-                    Event::Done
-                };
-                Step {
-                    send: vec![],
-                    events: vec![
-                        Event::Usage(Usage {
-                            input: count(&usage["input_tokens"])
-                                + count(&usage["cache_creation_input_tokens"])
-                                + cached,
-                            cached,
-                            output: count(&usage["output_tokens"]),
-                        }),
-                        end,
-                    ],
-                }
-            }
+            Some("result") => self.result(message),
             _ => Step::default(),
         }
+    }
+}
+
+impl Claude {
+    fn result(&mut self, message: &Value) -> Step {
+        let usage = &message["usage"];
+        let cached = count(&usage["cache_read_input_tokens"]);
+        self.usage.input +=
+            count(&usage["input_tokens"]) + count(&usage["cache_creation_input_tokens"]) + cached;
+        self.usage.cached += cached;
+        self.usage.output += count(&usage["output_tokens"]);
+        self.tools = 0;
+        let cut = std::mem::take(&mut self.cutting);
+        let end = if !self.joined.is_empty() {
+            // It goes straight on with the ones it hasn't read.
+            self.stop_again = self.stopping;
+            Event::Text(if cut { "" } else { "\n\n" }.into())
+        } else if message["is_error"] == true {
+            let reason = message["result"].as_str().map(String::from);
+            Event::Failed(reason.unwrap_or_else(|| message["errors"].to_string()))
+        } else {
+            Event::Done
+        };
+        Step { send: vec![], events: vec![Event::Usage(self.usage), end] }
     }
 }
 
@@ -181,25 +248,26 @@ pub struct Worker {
     folder: PathBuf,
     /// What it asked to do, which goes back with a yes.
     asked: HashMap<String, Value>,
+    claude: Claude,
 }
 
 impl Worker {
     pub fn new(folder: PathBuf) -> Worker {
-        Worker { folder, asked: HashMap::new() }
+        Worker { folder, asked: HashMap::new(), claude: Claude::default() }
     }
 }
 
 impl Protocol for Worker {
     fn start(&mut self) -> Step {
-        Claude.start()
+        self.claude.start()
     }
 
     fn prompt(&mut self, message: &Message) -> Step {
-        Claude.prompt(message)
+        self.claude.prompt(message)
     }
 
     fn stop(&mut self) -> Step {
-        Claude.stop()
+        self.claude.stop()
     }
 
     fn receive(&mut self, message: &Value) -> Step {
@@ -229,14 +297,14 @@ impl Protocol for Worker {
                 Step { send: vec![], events: using.collect() }
             }
             Some("system") if message["subtype"] == "init" => {
-                let mut step = Claude.receive(message);
+                let mut step = self.claude.receive(message);
                 step.events.push(Event::Chat(text(&message["session_id"])));
                 step
             }
             Some("system") if message["subtype"] == "compact_boundary" => Step::event(
                 Event::Notice("The chat got long, so Claude Code summed up the start of it".into()),
             ),
-            _ => Claude.receive(message),
+            _ => self.claude.receive(message),
         }
     }
 
@@ -285,7 +353,7 @@ mod tests {
 
     #[test]
     fn reads_a_reply() {
-        let mut claude = Claude;
+        let mut claude = Claude::default();
         let init = json!({"type": "system", "subtype": "init", "model": "claude-haiku-5-5"});
         assert_eq!(claude.receive(&init).events, [Event::Model("claude-haiku-5-5".into())]);
         let delta = json!({"type": "stream_event", "parent_tool_use_id": null, "event":
@@ -298,6 +366,57 @@ mod tests {
             claude.receive(&result).events,
             [Event::Usage(Usage { input: 650, cached: 100, output: 4 }), Event::Done]
         );
+    }
+
+    /// A result with one token each way.
+    fn result() -> Value {
+        json!({"type": "result", "usage": {"input_tokens": 1, "output_tokens": 1}})
+    }
+
+    fn read(step: &Step) -> Value {
+        json!({"type": "user", "isReplay": true, "uuid": step.send[0]["uuid"], "message": {}})
+    }
+
+    #[test]
+    fn a_message_joins_what_they_are_writing() {
+        let mut claude = Claude::default();
+        claude.prompt(&"hi".into());
+        assert!(claude.can_cut());
+        let now = claude.join(&"wait".into(), true);
+        assert!(now.send[0]["priority"] == "now");
+        let delta = json!({"type": "stream_event", "event":
+            {"delta": {"type": "text_delta", "text": "lost"}}});
+        assert!(claude.receive(&delta).events.is_empty());
+        assert!(!claude.receive(&result()).events.contains(&Event::Done), "it goes on");
+        claude.receive(&read(&now));
+        let both = Usage { input: 2, cached: 0, output: 2 };
+        assert_eq!(claude.receive(&result()).events, [Event::Usage(both), Event::Done]);
+    }
+
+    #[test]
+    fn a_message_waits_for_a_tool() {
+        let mut claude = Claude::default();
+        claude.prompt(&"hi".into());
+        let tool = json!({"type": "stream_event", "event":
+            {"content_block": {"type": "tool_use", "name": "keep"}}});
+        claude.receive(&tool);
+        assert!(!claude.can_cut());
+        let next = claude.join(&"wait".into(), false);
+        assert!(next.send[0]["priority"] == "next");
+        claude.receive(&json!({"type": "user", "message": {"content": [{"type": "tool_result"}]}}));
+        claude.receive(&read(&next));
+        assert!(claude.receive(&result()).events.contains(&Event::Done));
+    }
+
+    #[test]
+    fn stopping_also_stops_what_joined() {
+        let mut claude = Claude::default();
+        claude.prompt(&"hi".into());
+        let next = claude.join(&"wait".into(), false);
+        claude.stop();
+        assert!(!claude.receive(&result()).events.contains(&Event::Done));
+        assert_eq!(claude.receive(&read(&next)).send[0]["request"]["subtype"], "interrupt");
+        assert!(claude.receive(&result()).events.contains(&Event::Done));
     }
 
     #[test]
@@ -327,6 +446,9 @@ mod tests {
     fn an_error_is_not_a_reply() {
         let result = json!({"type": "result", "subtype": "success", "is_error": true,
             "result": "Not logged in", "usage": {}});
-        assert_eq!(Claude.receive(&result).events[1], Event::Failed("Not logged in".into()));
+        assert_eq!(
+            Claude::default().receive(&result).events[1],
+            Event::Failed("Not logged in".into())
+        );
     }
 }

@@ -5,6 +5,7 @@
 
 use crate::addons::{Server, Whose, try_out};
 use crate::agent::{Agent, Command};
+use crate::reload::BRIDGE;
 use crate::{check, judge};
 use chameleon_core::access::{Ask, Change, Reach};
 use chameleon_core::addons::Addon;
@@ -16,7 +17,7 @@ use chameleon_core::keepsakes::NewKeepsake;
 use chameleon_core::memory::Memory;
 use chameleon_core::missed::Missed;
 use chameleon_core::oldchats::{self, Chat};
-use chameleon_core::profile::{Own, Profile, Setting};
+use chameleon_core::profile::{EngineSettings, Own, Profile, Setting};
 use chameleon_core::wake::{Quiet, Rule};
 use chameleon_engine::{CHECK, Image};
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ pub async fn serve(
     mut output: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
     let (sender, mut answers) = mpsc::unbounded_channel::<Value>();
+    let mut changed = agent.changed.subscribe();
     let mut lines = input.split(b'\n');
     // Dropped at the end, which also drops any question that's still waiting.
     let mut requests = tokio::task::JoinSet::new();
@@ -63,6 +65,11 @@ pub async fn serve(
                 output.write_all(format!("{answer}\n").as_bytes()).await?;
                 output.flush().await?;
             }
+            Ok(()) = changed.changed(), if !review => {
+                let note = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                output.write_all(format!("{note}\n").as_bytes()).await?;
+                output.flush().await?;
+            }
             Some(_) = requests.join_next() => {}
         }
     }
@@ -77,13 +84,19 @@ async fn answer(agent: &Agent, review: bool, request: &Value) -> Option<Value> {
         "initialize" => {
             let wanted = params["protocolVersion"].as_str().unwrap_or_default();
             let version = PROTOCOLS.iter().find(|v| **v == wanted).unwrap_or(&PROTOCOLS[0]);
-            json!({"protocolVersion": version, "capabilities": {"tools": {}},
+            json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "chameleon", "version": env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
         // The profile is read every time, so taking access away works straight away.
         "tools/list" => match agent.profile() {
-            Ok(profile) => json!({"tools": Tools { agent, profile, review }.list().await}),
+            Ok(profile) => {
+                let tools = Tools { agent, profile, review }.list().await;
+                if !review {
+                    agent.offered.send_replace(tools.clone());
+                }
+                json!({"tools": tools})
+            }
             Err(error) => {
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error":
                     {"code": -32603, "message": error.to_string()}}));
@@ -105,6 +118,11 @@ async fn answer(agent: &Agent, review: bool, request: &Value) -> Option<Value> {
         }
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+/// Every tool they have now.
+pub async fn list(agent: &Agent, profile: Profile) -> Vec<Value> {
+    Tools { agent, profile, review: false }.list().await
 }
 
 /// Keeps two add-ons' tools apart. Engines only allow plain letters here.
@@ -168,6 +186,16 @@ pub fn own(profile: &Profile) -> Vec<Value> {
                 ("file", "The path of a picture or another file to keep", false),
             ],
         ));
+    }
+    // These only ask for the tools when a chat starts.
+    if matches!(
+        profile.settings.engine,
+        EngineSettings::Codex { .. } | EngineSettings::Antigravity {}
+    ) {
+        let about = "Use a tool you were given after this chat started. You're told when you \
+                     get one.";
+        let needs = ("arguments", "What it needs, as a JSON object", false);
+        tools.push(tool(BRIDGE, about, &[("tool", "Its name", true), needs]));
     }
     tools.extend(of_memory(profile));
     if profile.records().is_some() {
@@ -434,8 +462,9 @@ impl Tools<'_> {
     }
 
     async fn server(&self, addon: &Addon) -> io::Result<Option<Arc<Server>>> {
+        let answers = self.profile.answers(&addon.id);
         let mut servers = self.agent.servers.lock().await;
-        if let Some(server) = servers.get(&addon.id).filter(|server| server.is_open()) {
+        if let Some(server) = servers.get(&addon.id).filter(|server| server.is_open(&answers)) {
             return Ok(Some(server.clone()));
         }
         let whose = Whose::new(&self.agent.home, &self.profile, addon);
@@ -521,7 +550,13 @@ impl Tools<'_> {
         }
         theirs.change(Setting::Addons(addons))?;
         theirs.change(Setting::Wake(rules))?;
-        Ok("it's on, from the next new chat".into())
+        Ok(match addon.lacks(&theirs.answers(&addon.id)) {
+            Some(lacking) => format!(
+                "it's on, but does nothing until the user fills in its {lacking}, in the side \
+                 panel under Add-ons and skills"
+            ),
+            None => "it's on, from their next message".into(),
+        })
     }
 
     /// Who a helper is for.
@@ -737,6 +772,18 @@ impl Tools<'_> {
                 let change = access.edit(required("path")?, required("old")?, required("new")?)?;
                 self.change(change, call).await?;
                 return Ok(vec![text("saved")]);
+            }
+            BRIDGE => {
+                let (tool, given) = (required("tool")?, &arguments["arguments"]);
+                let given = match given.as_str() {
+                    Some(text) => serde_json::from_str(text)
+                        .map_err(|error| invalid(format!("the arguments aren't JSON: {error}")))?,
+                    None => given.clone(),
+                };
+                if [BRIDGE, CHECK].contains(&tool) {
+                    return Err(invalid("that isn't a new tool"));
+                }
+                return Box::pin(self.call(tool, &given)).await;
             }
             "run_command" => return Ok(vec![text(self.run(required("command")?, call).await?)]),
             "try_addon" if builds_addons(&self.profile) => {
@@ -986,7 +1033,7 @@ pub mod tests {
     use crate::wire::Update;
     use chameleon_core::access::Access;
     use chameleon_core::helpers::Job;
-    use chameleon_core::profile::{Cache, EngineSettings, Home, MemoryStyle, NewAgent, Settings};
+    use chameleon_core::profile::{Cache, Home, MemoryStyle, NewAgent, Settings};
     use std::fs;
 
     pub fn agent(folder: &Path, access: Access) -> Arc<Agent> {
@@ -999,6 +1046,7 @@ pub mod tests {
             keepsakes: true,
             cache: Cache::Long,
             addons: vec![],
+            addon_settings: Default::default(),
             skills: vec![],
             tools_off: vec![],
             missed: Missed::Keep,

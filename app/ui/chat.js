@@ -269,7 +269,15 @@ export class Chat {
     const now = this.log;
     const { reply, activity } = this;
     this.log = make("div");
-    for (const { from, text, files } of lines ?? []) {
+    this.fill(lines ?? []);
+    now.prepend(...this.log.childNodes);
+    Object.assign(this, { log: now, reply, activity });
+    if (log.contains(now)) this.toEnd();
+  }
+
+  /** Shows what a record has. */
+  fill(lines) {
+    for (const { from, text, files } of lines) {
       if (from === this.name) this.add(make("div", "message", ...markdown(text)));
       else if (from === "heartbeat") this.note(text, "heartbeat");
       else if (from === "event") this.note(text, "bell");
@@ -278,9 +286,6 @@ export class Chat {
       else if (from === "problem") this.ended(text);
       else this.said(text, files);
     }
-    now.prepend(...this.log.childNodes);
-    Object.assign(this, { log: now, reply, activity });
-    if (log.contains(now)) this.toEnd();
   }
 
   ask({ ask, what, why }) {
@@ -320,8 +325,9 @@ export class Chat {
 
   async startAgain() {
     if (!(await this.do({ do: "fresh" }))) return;
-    this.log.replaceChildren();
-    this.reply = this.activity = this.usage = null;
+    this.usage = null;
+    if (this.log.childElementCount && !this.log.lastElementChild.matches(".new-chat")) this.add(make("div", "new-chat", "New chat"));
+    this.toEnd();
   }
 
   async do(request) {

@@ -3,7 +3,8 @@
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
 import { refer, referAll, say, speakOf } from "./say.js";
-import { BRING, bringFields, extraFields, fileName, wakeFields, WISH } from "./extras.js";
+import { extraFields } from "./addons.js";
+import { BRING, bringFields, fileName, wakeFields, WISH } from "./extras.js";
 import { projectsToggle, youFields } from "./settings.js";
 import { setUp, updateOffer } from "./setup.js";
 import { cornerCards, fontFields, themeCards } from "./theme.js";
@@ -329,7 +330,7 @@ const QUESTIONS = {
         if (on) wish.focus();
         else wizard.set({ addonWish: (wish.value = "") });
       });
-      return [extraFields(answers, (now) => wizard.set({ addons: [...now.addons], skills: [...now.skills], addonNames: now.names }), wizard.problem, make_one, wish)];
+      return [extraFields(answers, ({ names, ...now }) => wizard.set({ ...now, addonNames: names }), wizard.problem, make_one, wish)];
     },
   },
   heartbeat: {
@@ -441,13 +442,15 @@ const settingsOf = (answers) => ({
   missed: answers.missed,
 });
 
-const makeThem = (answers) => invoke("create", {
+const makeThem = (answers) => invoke("create", { asked: {
   settings: settingsOf(answers),
   soul: answers.soul,
   prompt: answers.prompt,
   picture: answers.picture,
   key: usesKey(answers) ? answers.key.trim() : "",
-});
+  form: answers.form,
+  answers: answers.addon_settings,
+} });
 
 /** Kept if they leave halfway, until someone's made. */
 let answers;
@@ -459,7 +462,7 @@ export function openWizard({ first, made, cancel }) {
     memory: "archive", transcripts: true, private_transcripts: false, background_review: false, can_edit_self: true, keepsakes: true, engine: undefined, provider: "openrouter", url: SERVERS[0].id, key: "",
     model: undefined, modelName: undefined, needs: {}, settingUp: [], contained: false, access: { reach: "container", folders: [], shell: true, ask: "never" },
     you: { name: null, pronouns: null }, projects: false, name: "", name_later: false, pronouns: null, pronouns_later: false, tell_time: false, picture: null, preview: null, soul: "", heartbeat: null,
-    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, skills: [], tools_off: [], wake: [], missed: "keep", prompt: {},
+    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, addon_settings: {}, form: crypto.randomUUID(), skills: [], tools_off: [], wake: [], missed: "keep", prompt: {},
   };
   answers.first = first;
   if (!asked(answers).includes(now)) now = asked(answers)[0];

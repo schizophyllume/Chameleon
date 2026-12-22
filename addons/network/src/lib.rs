@@ -4,53 +4,16 @@
 mod find;
 mod send;
 
+use chameleon_addon::{invalid, optional, required, serve, text, tool};
 use serde_json::{Map, Value, json};
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
-/// An MCP server over stdin and stdout, until there's nothing more to read.
 pub fn run() -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let Ok(request) = serde_json::from_str::<Value>(&line?) else { continue };
-        if let Some(answer) = answer(&request) {
-            writeln!(output, "{answer}")?;
-            output.flush()?;
-        }
-    }
-    Ok(())
-}
-
-fn answer(request: &Value) -> Option<Value> {
-    // Notifications have no ID and need no answer.
-    let id = request.get("id")?;
-    let params = &request["params"];
-    let result = match request["method"].as_str().unwrap_or_default() {
-        "initialize" => json!({"protocolVersion": params["protocolVersion"],
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "network", "version": env!("CARGO_PKG_VERSION")}}),
-        "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
-        "tools/call" => {
-            let called = call(params["name"].as_str().unwrap_or_default(), &params["arguments"]);
-            let failed = called.is_err();
-            let text = called.unwrap_or_else(|error| error.to_string());
-            json!({"content": [{"type": "text", "text": text}], "isError": failed})
-        }
-        method => {
-            return Some(json!({"jsonrpc": "2.0", "id": id, "error":
-                {"code": -32601, "message": format!("no method called {method}")}}));
-        }
-    };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    serve("network", tools(), call)
 }
 
 fn tools() -> Value {
-    let tool = |name: &str, about: &str, required: &[&str], properties: Value| {
-        json!({"name": name, "description": about, "inputSchema":
-            {"type": "object", "properties": properties, "required": required}})
-    };
-    let text = |about: &str| json!({"type": "string", "description": about});
     json!([
         tool(
             "find_devices",
@@ -96,9 +59,8 @@ fn tools() -> Value {
 }
 
 fn call(name: &str, arguments: &Value) -> io::Result<String> {
-    let optional = |key: &str| arguments[key].as_str().filter(|value| !value.is_empty());
-    let required =
-        |key: &str| optional(key).ok_or_else(|| invalid(format!("\"{key}\" is missing")));
+    let optional = |key| optional(arguments, key);
+    let required = |key| required(arguments, key);
     match name {
         "find_devices" => find::devices(),
         "send_http" => {
@@ -126,10 +88,6 @@ fn call(name: &str, arguments: &Value) -> io::Result<String> {
         "wake_computer" => send::wake(required("mac")?),
         _ => Err(invalid(format!("there's no tool called {name}"))),
     }
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 /// Whether it's on the local network. Not this computer itself, where programs that trust
@@ -194,17 +152,8 @@ mod tests {
     }
 
     #[test]
-    fn answers_like_an_mcp_server() {
-        let ask = |method: &str, params: Value| {
-            answer(&json!({"id": 1, "method": method, "params": params})).unwrap()
-        };
-        assert_eq!(answer(&json!({"method": "notifications/initialized"})), None);
-        let tools = ask("tools/list", json!({}));
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
-        let outside = json!({"name": "send_http", "arguments": {"address": "http://1.1.1.1/"}});
-        let refused = ask("tools/call", outside);
-        assert_eq!(refused["result"]["isError"], true);
-        let said = refused["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(said.contains("isn't on the local network"), "{said}");
+    fn a_tool_refuses_the_internet() {
+        let said = call("send_http", &json!({"address": "http://1.1.1.1/"})).unwrap_err();
+        assert!(said.to_string().contains("isn't on the local network"), "{said}");
     }
 }

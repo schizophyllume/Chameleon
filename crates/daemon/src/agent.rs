@@ -4,6 +4,7 @@ use crate::addons::{self, Connectors, Server};
 use crate::check::Checked;
 use crate::container::Container;
 use crate::edits::Edits;
+use crate::reload::{self, Known};
 use crate::review;
 use crate::wire::{AgentStatus, Do, HeartbeatStatus, State, Update};
 use crate::{now, shell};
@@ -16,7 +17,7 @@ use chameleon_core::profile::{Chat, EngineSettings, ExactModel, Home, Profile};
 use chameleon_core::usage::Tokens;
 use chameleon_core::wake::{Event, Lately, Moment, Taken, Woken};
 use chameleon_engine::{Event as Heard, Image, Launch, Message, Session, ToolServer, Usage};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
@@ -30,6 +31,9 @@ const ASK_FOR: Duration = Duration::from_secs(600);
 const STOP_FOR: Duration = Duration::from_secs(10);
 /// How long a chat has to be quiet before it's reviewed.
 const REVIEW_AFTER: Duration = Duration::from_secs(600);
+/// How often one reply can start again for a message, so a busy channel can't keep them from
+/// ever finishing.
+const MOST_CUTS: usize = 3;
 const LOOK_AT_HEARTBEAT: Duration = Duration::from_secs(5);
 
 pub enum Command {
@@ -69,6 +73,23 @@ pub enum Why {
 }
 
 impl Turn {
+    /// Whether it can join the reply to another. The answer has to go to the same place.
+    fn belongs_with(&self, other: &Turn) -> bool {
+        match (&self.why, &other.why) {
+            (Why::User, Why::User) => true,
+            (Why::Happened(one), Why::Happened(other)) => other.is_from(&one.addon, &one.reply_to),
+            _ => false,
+        }
+    }
+
+    fn from(&self) -> String {
+        match &self.why {
+            Why::User => "you".into(),
+            Why::Heartbeat => "heartbeat".into(),
+            Why::Happened(woken) => woken.on().into(),
+        }
+    }
+
     fn is_heartbeat(&self) -> bool {
         matches!(self.why, Why::Heartbeat)
     }
@@ -79,6 +100,10 @@ pub struct Agent {
     pub id: String,
     pub home: Home,
     commands: mpsc::UnboundedSender<Command>,
+    /// The tools their engine last heard about.
+    pub offered: watch::Sender<Vec<Value>>,
+    /// Goes up when the engine should ask for them again.
+    pub changed: watch::Sender<u64>,
     updates: broadcast::Sender<Update>,
     status: Mutex<AgentStatus>,
     asks: Mutex<Asks>,
@@ -118,6 +143,8 @@ impl Agent {
             updates: broadcast::channel(4096).0,
             asks: Mutex::default(),
             stops: watch::channel(0).0,
+            offered: watch::channel(vec![]).0,
+            changed: watch::channel(0).0,
             changing: tokio::sync::Mutex::new(()),
             judging: tokio::sync::Mutex::new(()),
             checked: Mutex::default(),
@@ -286,8 +313,14 @@ impl Agent {
             status.addon_problems.remove(addon);
             return;
         };
-        self.warn(&problem);
-        status.addon_problems.insert(addon.into(), problem);
+        if status.addon_problems.get(addon) != Some(&problem) {
+            self.warn(&problem);
+            status.addon_problems.insert(addon.into(), problem);
+        }
+    }
+
+    pub fn forget_problems(&self, of: impl Fn(&str) -> bool) {
+        self.status.lock().unwrap().addon_problems.retain(|addon, _| !of(addon));
     }
 
     pub fn note(&self, text: String) {
@@ -295,7 +328,7 @@ impl Agent {
         self.update(Update::Note { text });
     }
 
-    fn update(&self, update: Update) {
+    pub fn update(&self, update: Update) {
         // Fails when nobody's watching, which is fine.
         let _ = self.updates.send(update);
     }
@@ -356,10 +389,17 @@ struct Live {
     /// The settings this engine started with, which can change while it runs.
     engine: EngineSettings,
     ready: bool,
+    known: Known,
 }
 
 struct Current {
     turn: Turn,
+    /// The IDs of messages that joined it.
+    joined: Vec<String>,
+    /// How often what they were writing was thrown away for one.
+    cuts: usize,
+    /// Whether the add-on it came from is showing that a reply is on its way.
+    shown: bool,
     said: String,
     stopping: Option<Instant>,
     /// The latest count for this turn. An engine can send several, each replacing the last.
@@ -400,6 +440,7 @@ impl Life {
                 _ = tick.tick() => self.tick(),
             }
             self.start_next().await;
+            self.join();
         }
     }
 
@@ -409,7 +450,7 @@ impl Life {
                 if let Some(live) = &mut self.live {
                     live.ready = true;
                 }
-                self.prompt();
+                self.prompt("");
             }
             Heard::Model(name) => self.model(name),
             Heard::Text(text) => {
@@ -467,16 +508,16 @@ impl Life {
         {
             self.agent.update(Update::Started {
                 id: turn.id.clone(),
-                from: match &turn.why {
-                    Why::User => "you".into(),
-                    Why::Heartbeat => "heartbeat".into(),
-                    Why::Happened(woken) => woken.on().into(),
-                },
+                from: turn.from(),
                 text: turn.text.clone(),
             });
             self.agent.status.lock().unwrap().state = State::Replying;
+            self.show_replying(&turn, true);
             self.current = Some(Current {
                 turn,
+                joined: vec![],
+                cuts: 0,
+                shown: true,
                 said: String::new(),
                 stopping: None,
                 usage: Usage::default(),
@@ -490,8 +531,123 @@ impl Life {
                     }
                 }
             }
-            self.prompt();
+            let news = self.reload().await;
+            self.prompt(&news);
         }
+    }
+
+    /// Lets the add-on it came from show that a reply is on its way.
+    fn show_replying(&self, turn: &Turn, on: bool) {
+        if let Why::Happened(woken) = &turn.why
+            && let Some(to) = &woken.reply_to
+        {
+            self.connectors.replying(&woken.addon, on, to);
+        }
+    }
+
+    /// Gets them any new tools and skills. Returns what to tell them about it.
+    async fn reload(&mut self) -> String {
+        let Some(live) = self.live.as_mut().filter(|live| live.ready) else {
+            return String::new();
+        };
+        let now = self.agent.profile().and_then(|now| Ok((Known::now(&now)?, now)));
+        let (now, profile) = match now {
+            Ok(now) => now,
+            Err(error) => {
+                self.agent.note(format!("couldn't look for new tools and skills: {error}"));
+                return String::new();
+            }
+        };
+        if now == live.known {
+            return String::new();
+        }
+        let again = live.session.asks_again();
+        let news = reload::reload(&self.agent, &profile, &live.known, &now, again).await;
+        live.known = now;
+        news
+    }
+
+    /// Adds what has just come in to the reply that's going, if it belongs there.
+    fn join(&mut self) {
+        loop {
+            let (Some(live), Some(current)) = (&mut self.live, &mut self.current) else { return };
+            if !live.ready || current.stopping.is_some() || !live.session.can_join() {
+                return;
+            }
+            let belongs = |turn: &Turn| turn.belongs_with(&current.turn);
+            let Some(turn) = self.queue.iter().position(belongs) else { return };
+            let turn = self.queue.remove(turn).expect("it was just found");
+            let cut = live.session.can_cut() && current.cuts < MOST_CUTS;
+            let mut lost = String::new();
+            if cut {
+                current.cuts += 1;
+                lost = std::mem::take(&mut current.said);
+            }
+            current.joined.extend(turn.id.clone());
+            current.turn.text.push_str(&format!("\n\n{}", turn.text));
+            let name = live.name.clone();
+            // The user has seen what was written so far. Anyone else never will.
+            let unsent = cut && !matches!(turn.why, Why::User);
+            if !unsent && !lost.trim().is_empty() {
+                self.record(&name, lost.trim(), &[]);
+            }
+            self.agent.update(Update::Started {
+                id: turn.id.clone(),
+                from: turn.from(),
+                text: turn.text.clone(),
+            });
+            let (mut message, names) = match self.message(&turn) {
+                Ok(message) => message,
+                Err(error) => {
+                    self.agent.note(format!("couldn't give that file: {error}"));
+                    continue;
+                }
+            };
+            if unsent {
+                message.text = format!(
+                    "[This came in while you were writing. None of that was sent, so put \
+                     everything in your next reply.]\n\n{}",
+                    message.text
+                );
+            }
+            if let Some(live) = &mut self.live {
+                live.session.join(&message, cut);
+            }
+            self.record_turn(&turn, &names);
+        }
+    }
+
+    /// A turn as the engine gets it, and the names of its files.
+    fn message(&mut self, turn: &Turn) -> io::Result<(Message, Vec<String>)> {
+        let mut message = Message { text: turn.text.clone(), images: vec![] };
+        let mut names = vec![];
+        if let Some(live) = &self.live {
+            for file in &turn.files {
+                let copy = live.chat.give(file)?;
+                message.images.extend(Image::open(&copy)?);
+                names.push(copy.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            }
+        }
+        for name in &names {
+            message.text.push_str(&format!("\n\n[I gave you a file: {name}]"));
+        }
+        if turn.is_heartbeat() {
+            message.text = format!("[heartbeat] {}", message.text);
+        }
+        if self.agent.profile().is_ok_and(|profile| profile.settings.tell_time) {
+            message.text = format!("{}\n\n{}", message.text, instructions::sent_now());
+        }
+        Ok((message, names))
+    }
+
+    fn record_turn(&mut self, turn: &Turn, names: &[String]) {
+        let from = match &turn.why {
+            Why::User => self.live.as_ref().map(|live| live.user.clone()).unwrap_or_default(),
+            Why::Heartbeat => "heartbeat".into(),
+            // The text says what it was.
+            Why::Happened(_) => "event".into(),
+        };
+        self.record(&from, &turn.text, names);
     }
 
     /// What they missed, once. Not for a helper or anyone who hears of nothing.
@@ -511,8 +667,8 @@ impl Life {
         Ok(Some(text))
     }
 
-    /// Sends the current message once the engine is ready for it.
-    fn prompt(&mut self) {
+    /// Sends the current message once the engine is ready for it. `news` comes first.
+    fn prompt(&mut self, news: &str) {
         if self.current.is_none() || self.live.as_ref().is_none_or(|live| !live.ready) {
             return;
         }
@@ -520,25 +676,13 @@ impl Life {
             self.agent.note(format!("couldn't show what came in earlier: {error}"));
             None
         });
-        let (Some(live), Some(current)) = (&mut self.live, &self.current) else { return };
-        let turn = &current.turn;
-        let mut message = Message { text: turn.text.clone(), images: vec![] };
-        let mut names = vec![];
-        let given: io::Result<()> = turn.files.iter().try_for_each(|file| {
-            let copy = live.chat.give(file)?;
-            message.images.extend(Image::open(&copy)?);
-            names.push(copy.file_name().unwrap_or_default().to_string_lossy().into_owned());
-            Ok(())
-        });
-        if let Err(error) = given {
-            return self.finish(Some(format!("couldn't give that file: {error}")));
-        }
-        for name in &names {
-            message.text.push_str(&format!("\n\n[I gave you a file: {name}]"));
-        }
-        if turn.is_heartbeat() {
-            message.text = format!("[heartbeat] {}", message.text);
-        }
+        let Some(turn) = self.current.as_ref().map(|current| current.turn.clone()) else { return };
+        let (mut message, names) = match self.message(&turn) {
+            Ok(message) => message,
+            Err(error) => {
+                return self.finish(Some(format!("couldn't give that file: {error}")));
+            }
+        };
         let reviewed = std::mem::take(&mut self.review.changes);
         if !reviewed.is_empty() {
             let changes = reviewed.join("\n- ");
@@ -557,17 +701,10 @@ impl Life {
         if let Some(missed) = &missed {
             message.text = format!("{missed}\n{}", message.text);
         }
-        if self.agent.profile().is_ok_and(|profile| profile.settings.tell_time) {
-            message.text = format!("{}\n\n{}", message.text, instructions::sent_now());
+        message.text.insert_str(0, news);
+        if let Some(live) = &mut self.live {
+            live.session.prompt(&message);
         }
-        live.session.prompt(&message);
-        let from = match &turn.why {
-            Why::User => live.user.clone(),
-            Why::Heartbeat => "heartbeat".into(),
-            // The text says what it was.
-            Why::Happened(_) => "event".into(),
-        };
-        let text = turn.text.clone();
         let run = self.agent.home.run().join(&self.agent.id);
         if let Err(error) = self.agent.profile().and_then(|now| review::follow(&now, &run)) {
             self.agent.note(format!("Background review didn't work: {error}"));
@@ -575,7 +712,7 @@ impl Life {
         if let Some(missed) = missed {
             self.record("event", &missed, &[]);
         }
-        self.record(&from, &text, &names);
+        self.record_turn(&turn, &names);
     }
 
     fn finish(&mut self, problem: Option<String>) {
@@ -593,6 +730,7 @@ impl Life {
             self.record("problem", problem, &[]);
         }
         self.count(current.usage);
+        self.show_replying(&current.turn, false);
         let was_asked = current.stopping.is_some();
         if current.turn.is_heartbeat() {
             self.beat_ended(problem.clone());
@@ -606,6 +744,9 @@ impl Life {
             status.problem = problem.clone();
         }
         drop(status);
+        for id in current.joined {
+            self.agent.update(Update::Finished { id: Some(id), problem: None });
+        }
         self.agent.update(Update::Finished { id: current.turn.id, problem });
     }
 
@@ -703,6 +844,13 @@ impl Life {
     }
 
     fn tick(&mut self) {
+        // While a question waits for the user, nothing's on its way.
+        let asking = !self.agent.asks.lock().unwrap().waiting.is_empty();
+        if let Some(current) = self.current.as_mut().filter(|current| current.shown == asking) {
+            current.shown = !asking;
+            let turn = current.turn.clone();
+            self.show_replying(&turn, !asking);
+        }
         let stopping = self.current.as_ref().and_then(|current| current.stopping);
         if stopping.is_some_and(|since| since.elapsed() > STOP_FOR) {
             let text =
@@ -802,16 +950,29 @@ impl Life {
         unseen.save(&self.run_folder())
     }
 
-    /// Queues whatever it's time for. Not while they're busy, so what comes in the meantime
-    /// arrives together.
+    /// Queues whatever it's time for. While they're busy, that's only more from where they're
+    /// answering, if it can join. The rest arrives together afterwards.
     fn wake_for(&mut self) -> io::Result<()> {
-        if !self.waiting || self.current.is_some() || !self.queue.is_empty() {
+        let within = match &self.current {
+            Some(Current { turn: Turn { why: Why::Happened(woken), .. }, .. })
+                if self.live.as_ref().is_some_and(|live| live.session.can_join()) =>
+            {
+                Some(woken.clone())
+            }
+            Some(_) => return Ok(()),
+            None => None,
+        };
+        if !self.waiting || (within.is_none() && !self.queue.is_empty()) {
             return Ok(());
         }
         let profile = self.agent.profile()?;
         let mut lately = Lately::load(&self.run_folder())?;
         let orphans = lately.orphans(&profile.settings.wake);
-        let ready = lately.ready(&profile.settings.wake, Moment::now());
+        let (rules, now) = (&profile.settings.wake, Moment::now());
+        let ready = match &within {
+            Some(woken) => lately.ready_in(rules, now, woken),
+            None => lately.ready(rules, now),
+        };
         self.waiting = lately.is_waiting();
         if ready.is_empty() && orphans.is_empty() {
             return Ok(());
@@ -896,7 +1057,8 @@ async fn wake(agent: Arc<Agent>, program: PathBuf) -> io::Result<Live> {
         check: profile.settings.access.ask == Ask::Risky,
     };
     *agent.checked.lock().unwrap() = Checked::default();
-    let told = addons::told(&agent.home, &profile).await?;
+    let known = Known::now(&profile)?;
+    let told = addons::told(&agent.home, &profile, |_| true).await?;
     // On its own thread, because the system keyring blocks.
     let prepare = move || {
         let chat = profile.open_chat(&agent.home, tools, &told)?;
@@ -909,7 +1071,7 @@ async fn wake(agent: Arc<Agent>, program: PathBuf) -> io::Result<Live> {
     let session = Session::start(launch, protocol).await?;
     let user = chat.user.clone().unwrap_or_else(|| "you".into());
     let (name, engine) = (profile.settings.name, profile.settings.engine);
-    Ok(Live { session, chat, name, user, engine, ready: false })
+    Ok(Live { session, chat, name, user, engine, ready: false, known })
 }
 
 async fn next(live: &mut Option<Live>) -> Heard {

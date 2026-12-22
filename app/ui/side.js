@@ -2,7 +2,8 @@
 // in place of the panel, and choosing goes back.
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, field, heartbeatFields, iconButton, invoke, make, modelChoices, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
-import { askHelper, BRING, bringFields, extraFields, getHelp, openAgent, wakeFields } from "./extras.js";
+import { extraFields } from "./addons.js";
+import { askHelper, BRING, bringFields, getHelp, openAgent, wakeFields } from "./extras.js";
 import { refer } from "./say.js";
 import { updateOffer } from "./setup.js";
 import { isReviewed, reviewToggle, sayPrivate, toldFields } from "./told.js";
@@ -57,12 +58,21 @@ const EDITORS = {
     bringFields("Import from another app", null, (source) => getHelp("import", agent.id, BRING, source), problem),
   ],
   extras(agent, save, problem) {
-    let now = agent;
-    return [
-      extraFields(agent, (chosen) => (now = chosen), problem),
-      button("main", async () => (await save("addons", now.addons, true)) && save("skills", now.skills), "Save"),
-      askHelper("addon", agent.id, "Make one with a helper", problem),
-    ];
+    let saved = agent;
+    const change = async ({ addons, skills, wake, addon_settings, form }) => {
+      const same = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+      for (const [addon, answers] of Object.entries(addon_settings)) {
+        if (!same(answers, saved.addon_settings[addon])) await invoke("answer_addon", { form, agent: agent.id, addon, answers });
+      }
+      const all = { addons, skills, wake };
+      for (const [set, to] of Object.entries(all)) {
+        if (!same(to, saved[set]) && !(await save(set, to, true))) return;
+      }
+      saved = { ...all, addon_settings };
+    };
+    // One at a time, so the newest is what stays.
+    let last = Promise.resolve();
+    return [extraFields(agent, (now) => (last = last.then(() => change(now)).catch(problem)), problem, askHelper("addon", agent.id, "Make one with a helper", problem))];
   },
   wake(agent, save, problem) {
     let now = agent;
@@ -100,7 +110,7 @@ const MEMORIES = { archive: "Notes and an archive", file: "Just notes", none: "N
 const NEXT_CHAT = "Starts with their next new chat.";
 /** When a change starts to count. Without one, it's straight away. */
 const STARTS = {
-  model: NEXT_CHAT, memory: NEXT_CHAT, extras: NEXT_CHAT, cache: NEXT_CHAT, soul: NEXT_CHAT, told: NEXT_CHAT,
+  model: NEXT_CHAT, memory: NEXT_CHAT, extras: "Starts with your next message.", cache: NEXT_CHAT, soul: NEXT_CHAT, told: NEXT_CHAT,
   access: "Taking something away works at once. Anything new starts with their next new chat.",
 };
 
@@ -129,9 +139,11 @@ export function tokensCard(tokens, usage) {
 
 export function drawSide(agent, usage, saved) {
   if (open === agent.id) return;
-  const back = (setting) => {
+  let changed = false;
+  const back = async (setting) => {
     open = null;
-    drawSide(agent, usage, saved);
+    if (changed) await saved();
+    else drawSide(agent, usage, saved);
     place.querySelector(`[data-setting="${setting}"]`)?.focus();
   };
   const edit = (setting) => {
@@ -146,6 +158,7 @@ export function drawSide(agent, usage, saved) {
     const save = async (set, to, more) => {
       try {
         await invoke("change", { agent: agent.id, setting: { set, to } });
+        changed = true;
         if (more) return true;
         open = null;
         await saved();

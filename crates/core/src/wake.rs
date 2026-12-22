@@ -303,6 +303,20 @@ impl Lately {
 
     /// Everything that's time for, with each conversation in one piece.
     pub fn ready(&mut self, rules: &[Rule], now: Moment) -> Vec<Woken> {
+        self.ready_from(rules, now, |_, _| true)
+    }
+
+    /// The same, only from a conversation they're already in.
+    pub fn ready_in(&mut self, rules: &[Rule], now: Moment, woken: &Woken) -> Vec<Woken> {
+        self.ready_from(rules, now, |addon, to| woken.is_from(addon, to))
+    }
+
+    fn ready_from(
+        &mut self,
+        rules: &[Rule],
+        now: Moment,
+        wanted: impl Fn(&str, &Option<Value>) -> bool,
+    ) -> Vec<Woken> {
         let mut ready = vec![];
         for rule in rules {
             let Some(held) = self.rules.get_mut(&rule.key()) else { continue };
@@ -312,9 +326,11 @@ impl Lately {
             if !passed(held.last, every) {
                 continue;
             }
-            let (kept, free): (Vec<_>, Vec<_>) = std::mem::take(&mut held.waiting)
-                .into_iter()
-                .partition(|w| rule.quiet.as_ref().is_some_and(|q| q.holds(&w.event, now.clock)));
+            let (kept, free): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut held.waiting).into_iter().partition(|w| {
+                    !wanted(&w.addon, &w.event.reply_to)
+                        || rule.quiet.as_ref().is_some_and(|q| q.holds(&w.event, now.clock))
+                });
             held.waiting = kept;
             let mut conversations: Vec<Vec<Waiting>> = vec![];
             for one in free {
@@ -348,6 +364,11 @@ impl Lately {
 }
 
 impl Woken {
+    /// Whether it's from somewhere an answer goes, and that's the same place.
+    pub fn is_from(&self, addon: &str, reply_to: &Option<Value>) -> bool {
+        reply_to.is_some() && self.reply_to == *reply_to && self.addon == addon
+    }
+
     pub fn on(&self) -> &str {
         self.events.first().map_or("", |event| &event.on)
     }
@@ -371,6 +392,23 @@ mod tests {
 
     fn event(on: &str, id: &str, from: &str) -> Event {
         Event { on: on.into(), id: Some(id.into()), from: Some(from.into()), ..Event::default() }
+    }
+
+    #[test]
+    fn a_conversation_they_are_in_can_go_first() {
+        let rules = [Rule::new("chat.*")];
+        let mut lately = Lately::default();
+        let said = |id: &str, to: &str| Event {
+            reply_to: Some(json!({"channel": to})),
+            ..event("chat.new", id, "bee")
+        };
+        lately.add(&rules, "chat", &said("1", "moss"), 1);
+        let woken = lately.ready(&rules, noon(1)).remove(0);
+        lately.add(&rules, "chat", &said("2", "mud"), 2);
+        lately.add(&rules, "chat", &said("3", "moss"), 2);
+        let more = lately.ready_in(&rules, noon(2), &woken);
+        assert_eq!((more.len(), more[0].events[0].id.as_deref()), (1, Some("3")));
+        assert_eq!(lately.ready(&rules, noon(3))[0].events[0].id.as_deref(), Some("2"));
     }
 
     fn at(at: u64, clock: &str) -> Moment {

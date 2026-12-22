@@ -68,6 +68,20 @@ pub struct Codex {
     turn: String,
     next_id: u64,
     usage: Usage,
+    /// Messages that joined the reply, by request, until Codex says it has them.
+    /// None if it no longer matters.
+    joining: Vec<(u64, Option<Value>)>,
+    /// The ones it turned down, which start a reply of their own.
+    late: Vec<Value>,
+    stopping: bool,
+    /// Whether it has said something since it last used a tool.
+    spoke: bool,
+}
+
+fn said(message: &Message) -> Vec<Value> {
+    let images =
+        message.images.iter().map(|image| json!({"type": "localImage", "path": image.path}));
+    images.chain([json!({"type": "text", "text": message.text})]).collect()
 }
 
 impl Codex {
@@ -88,6 +102,10 @@ impl Codex {
             turn: String::new(),
             next_id: FIRST_TURN,
             usage: Usage::default(),
+            joining: vec![],
+            late: vec![],
+            stopping: false,
+            spoke: false,
         }
     }
 }
@@ -100,18 +118,30 @@ impl Protocol for Codex {
     }
 
     fn prompt(&mut self, message: &Message) -> Step {
+        self.usage = Usage::default();
+        self.forget_joining();
+        (self.stopping, self.spoke) = (false, false);
+        self.turn(said(message))
+    }
+
+    fn can_join(&self) -> bool {
+        // Before that there's nothing to join.
+        !self.turn.is_empty()
+    }
+
+    /// Codex reads it after what it's writing, or after the tool it's using.
+    fn join(&mut self, message: &Message, _cut: bool) -> Step {
         let id = self.next_id;
         self.next_id += 1;
-        self.usage = Usage::default();
-        let images =
-            message.images.iter().map(|image| json!({"type": "localImage", "path": image.path}));
-        let input: Vec<Value> =
-            images.chain([json!({"type": "text", "text": message.text})]).collect();
-        Step::send(json!({"id": id, "method": "turn/start",
-            "params": {"threadId": self.thread, "input": input}}))
+        let input = said(message);
+        self.joining.push((id, Some(input.clone().into())));
+        let send = json!({"id": id, "method": "turn/steer", "params":
+            {"threadId": self.thread, "expectedTurnId": self.turn, "input": input}});
+        Step::send(send)
     }
 
     fn stop(&mut self) -> Step {
+        self.stopping = true;
         let id = self.next_id;
         self.next_id += 1;
         Step::send(json!({"id": id, "method": "turn/interrupt",
@@ -150,7 +180,15 @@ impl Protocol for Codex {
             }
             (Some("item/started"), None) if self.folder().is_some() => self.using(&params["item"]),
             (Some("item/started"), None) => match params["item"]["type"].as_str() {
-                Some("mcpToolCall") => Step::event(Event::Tool(text(&params["item"]["tool"]))),
+                // Otherwise it runs into the last one.
+                Some("agentMessage") => match std::mem::replace(&mut self.spoke, true) {
+                    true => Step::event(Event::Text("\n\n".into())),
+                    false => Step::default(),
+                },
+                Some("mcpToolCall") => {
+                    self.spoke = false;
+                    Step::event(Event::Tool(text(&params["item"]["tool"])))
+                }
                 Some(kind @ ("commandExecution" | "fileChange" | "webSearch")) => {
                     Step::event(Event::Tool(kind.into()))
                 }
@@ -170,6 +208,17 @@ impl Protocol for Codex {
             }
             (Some("turn/completed"), None) => {
                 let turn = &params["turn"];
+                self.turn.clear();
+                if turn["status"] == "completed" && !self.stopping {
+                    if !self.late.is_empty() {
+                        return self.start_late();
+                    }
+                    if self.is_joining() {
+                        // It ended first, so the answer to each is still to come.
+                        return Step::default();
+                    }
+                }
+                self.forget_joining();
                 Step::event(match turn["status"].as_str() {
                     Some("completed") => Event::Done,
                     Some("interrupted") => Event::Failed("stopped".into()),
@@ -188,6 +237,40 @@ impl Protocol for Codex {
 }
 
 impl Codex {
+    fn turn(&mut self, input: Vec<Value>) -> Step {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.turn.clear();
+        Step::send(json!({"id": id, "method": "turn/start",
+            "params": {"threadId": self.thread, "input": input}}))
+    }
+
+    fn is_joining(&self) -> bool {
+        self.joining.iter().any(|(_, input)| input.is_some())
+    }
+
+    fn forget_joining(&mut self) {
+        self.joining.iter_mut().for_each(|(_, input)| *input = None);
+        self.late.clear();
+    }
+
+    fn start_late(&mut self) -> Step {
+        let late = std::mem::take(&mut self.late);
+        self.turn(late.into_iter().flat_map(|input| input.as_array().cloned()).flatten().collect())
+    }
+
+    /// Codex's answer to a message that joined. It says no if the reply has just ended.
+    fn joined(&mut self, input: Value, refused: bool) -> Step {
+        if refused {
+            self.late.push(input);
+        }
+        match self.turn.is_empty() && !self.is_joining() {
+            true if self.stopping || self.late.is_empty() => Step::event(Event::Done),
+            true => self.start_late(),
+            false => Step::default(),
+        }
+    }
+
     /// The project it's in.
     fn folder(&self) -> Option<&std::path::Path> {
         match &self.kind {
@@ -250,7 +333,12 @@ impl Codex {
     }
 
     fn response(&mut self, id: Option<u64>, message: &Value) -> Step {
-        if let Some(error) = message.get("error") {
+        let error = message.get("error");
+        if let Some(at) = self.joining.iter().position(|(one, _)| Some(*one) == id) {
+            let (_, input) = self.joining.remove(at);
+            return input.map_or_else(Step::default, |input| self.joined(input, error.is_some()));
+        }
+        if let Some(error) = error {
             return Step::event(Event::Failed(text(&error["message"])));
         }
         match id {
@@ -375,6 +463,40 @@ mod tests {
         codex.prompt(&"next".into());
         let one = Usage { input: 10, cached: 4, output: 1 };
         assert_eq!(codex.receive(&update).events, [Event::Usage(one)]);
+    }
+
+    #[test]
+    fn a_message_joins_the_reply() {
+        let mut codex = codex();
+        let begin = json!({"method": "turn/started", "params": {"turn": {"id": "u1"}}});
+        let end = json!({"method": "turn/completed", "params": {"turn": {"status": "completed"}}});
+        codex.prompt(&"hi".into());
+        assert!(!codex.can_join(), "it hasn't started");
+        codex.receive(&begin);
+        let steer = codex.join(&"wait".into(), false);
+        assert_eq!(steer.send[0]["params"]["expectedTurnId"], "u1");
+        codex.receive(&json!({"id": steer.send[0]["id"], "result": {}}));
+        assert_eq!(codex.receive(&end).events, [Event::Done]);
+
+        // This one came just too late.
+        codex.prompt(&"hi".into());
+        codex.receive(&begin);
+        let steer = codex.join(&"wait".into(), false);
+        assert!(codex.receive(&end).events.is_empty(), "it isn't over yet");
+        let no = codex.receive(&json!({"id": steer.send[0]["id"], "error": {"message": "over"}}));
+        assert_eq!(no.send[0]["method"], "turn/start");
+        assert_eq!(no.send[0]["params"]["input"][0]["text"], "wait");
+        codex.receive(&begin);
+        assert_eq!(codex.receive(&end).events, [Event::Done]);
+
+        // A stopped reply takes what joined with it.
+        codex.prompt(&"hi".into());
+        codex.receive(&begin);
+        let steer = codex.join(&"wait".into(), false);
+        codex.stop();
+        assert_eq!(codex.receive(&end).events, [Event::Done]);
+        let no = codex.receive(&json!({"id": steer.send[0]["id"], "error": {"message": "over"}}));
+        assert!(no.events.is_empty() && no.send.is_empty());
     }
 
     #[test]
