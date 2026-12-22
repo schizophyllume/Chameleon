@@ -27,6 +27,11 @@ impl Transcript {
         }
     }
 
+    /// Carries on with a file, or starts it.
+    pub fn open(path: &Path) -> io::Result<Transcript> {
+        File::options().append(true).create(true).open(path).map(Transcript)
+    }
+
     /// Saved straight away, so a crash loses nothing.
     pub fn add(&mut self, from: &str, text: &str, files: &[String]) -> io::Result<()> {
         let time = jiff::Timestamp::now().to_string();

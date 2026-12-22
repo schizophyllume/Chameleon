@@ -209,6 +209,9 @@ pub struct Settings {
     /// Add-ons that are on for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addons: Vec<String>,
+    /// Tools the user turned off, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_off: Vec<String>,
     /// Skills they can read, besides the ones their add-ons bring.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
@@ -224,6 +227,25 @@ pub struct Settings {
     pub wake: Vec<Rule>,
     /// Set if they're a helper that Chameleon made.
     pub helps: Option<Helps>,
+}
+
+impl Settings {
+    pub fn can_use(&self, tool: &str) -> bool {
+        self.tools_off.iter().all(|off| off != tool)
+    }
+
+    /// With a tool that's off, the setting it belongs to is off too.
+    pub fn in_effect(mut self) -> Settings {
+        self.access.shell &= self.can_use("run_command");
+        self.can_edit_self &= self.can_use("edit_personality");
+        let next = self.can_use("set_next_heartbeat");
+        let rewrite = self.can_use("rewrite_heartbeat");
+        if let Some(heartbeat) = &mut self.heartbeat {
+            heartbeat.can_choose_next &= next;
+            heartbeat.can_rewrite &= rewrite;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -248,6 +270,28 @@ fn is_no(on: &bool) -> bool {
 
 fn yes() -> bool {
     true
+}
+
+impl Setting {
+    /// The tools it says they should have.
+    fn wants(&self) -> Vec<&'static str> {
+        let all = match self {
+            Setting::Access(access) => vec![(access.shell, "run_command")],
+            Setting::CanEditSelf(can) => {
+                vec![(*can, "edit_personality"), (*can, "change_pronouns")]
+            }
+            Setting::UpToThem(own) => vec![
+                (own.contains(&Own::Name), "choose_name"),
+                (own.contains(&Own::Pronouns), "change_pronouns"),
+            ],
+            Setting::Heartbeat(Some(heartbeat)) => vec![
+                (heartbeat.can_choose_next, "set_next_heartbeat"),
+                (heartbeat.can_rewrite, "rewrite_heartbeat"),
+            ],
+            _ => vec![],
+        };
+        all.into_iter().filter_map(|(wanted, tool)| wanted.then_some(tool)).collect()
+    }
 }
 
 /// A change to one setting of an agent that already exists.
@@ -276,6 +320,7 @@ pub enum Setting {
     Pronouns(Option<String>),
     UpToThem(Vec<Own>),
     TellTime(bool),
+    ToolsOff(Vec<String>),
     /// Their own words for a part of what they're told. None goes back to Chameleon's.
     Prompt(String, Option<String>),
 }
@@ -553,6 +598,10 @@ impl Profile {
                 leave(&mut file, self.up_to_them_without(Own::Pronouns));
             }
             Setting::UpToThem(own) => leave(&mut file, own),
+            Setting::ToolsOff(tools) if tools.is_empty() => drop(file.remove("tools_off")),
+            Setting::ToolsOff(tools) => {
+                file["tools_off"] = toml_edit::value(toml_edit::Array::from_iter(tools));
+            }
             Setting::Prompt(part, text) => return self.change_prompt(&part, text.as_deref()),
             Setting::Missed(missed) => {
                 file["missed"] = toml_edit::value(match missed {
@@ -586,6 +635,18 @@ impl Profile {
 
     fn up_to_them_without(&self, chosen: Own) -> Vec<Own> {
         self.settings.up_to_them.iter().copied().filter(|own| *own != chosen).collect()
+    }
+
+    /// A change by the user. Turning a setting on brings back its tools if they were off.
+    pub fn change_by_user(&mut self, setting: Setting) -> io::Result<()> {
+        let wanted = setting.wants();
+        self.change(setting)?;
+        let off = self.settings.tools_off.iter();
+        let off: Vec<_> = off.filter(|tool| !wanted.contains(&tool.as_str())).cloned().collect();
+        if off == self.settings.tools_off {
+            return Ok(());
+        }
+        self.change(Setting::ToolsOff(off))
     }
 
     pub fn can_choose(&self, own: Own) -> bool {
@@ -817,6 +878,7 @@ pub(crate) mod tests {
                 cache: Cache::Long,
                 addons: vec![],
                 skills: vec![],
+                tools_off: vec![],
                 missed: Missed::Keep,
                 pronouns: Some("she/her".into()),
                 asleep: false,
@@ -834,6 +896,27 @@ pub(crate) mod tests {
             prompt: Changes::new(),
             picture: None,
         }
+    }
+
+    #[test]
+    fn a_tool_and_its_setting_agree() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut moth = Home::at(folder.path()).create(agent("Moth")).unwrap();
+        let access = Access { shell: true, ..Access::default() };
+        moth.change(Setting::Access(access.clone())).unwrap();
+        let off = ["run_command", "edit_personality", "keep"].map(String::from).to_vec();
+        moth.change_by_user(Setting::ToolsOff(off)).unwrap();
+        let now = moth.settings.clone().in_effect();
+        assert!(!now.access.shell && !now.can_edit_self);
+        moth.change(Setting::CanEditSelf(true)).unwrap();
+        assert!(!moth.settings.can_use("edit_personality"), "only the user brings one back");
+        moth.change_by_user(Setting::CanEditSelf(true)).unwrap();
+        moth.change_by_user(Setting::Access(access)).unwrap();
+        assert_eq!(moth.settings.tools_off, ["keep"]);
+        moth.change_by_user(Setting::ToolsOff(vec![])).unwrap();
+        assert!(
+            !fs::read_to_string(moth.folder.join("profile.toml")).unwrap().contains("tools_off")
+        );
     }
 
     fn tools() -> ToolServer {

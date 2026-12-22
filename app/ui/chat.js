@@ -40,12 +40,23 @@ function tool(name) {
   return TOOLS[plain] ?? ["tool", `Using ${plain.replaceAll("_", " ")}`];
 }
 
+/** The engines' own tools, in projects. What it's used on comes after. */
+const WORK = {
+  Bash: ["command", "Running"], PowerShell: ["command", "Running"], Read: ["file", "Reading"], Edit: ["edit", "Changing"],
+  Write: ["fresh", "Writing"], NotebookEdit: ["edit", "Changing"], Grep: ["search", "Searching for"], Glob: ["search", "Looking for"],
+  WebSearch: ["search", "Searching the web for"], WebFetch: ["cloud", "Opening"], Agent: ["helper", "Handing off"], Task: ["helper", "Handing off"],
+  Skill: ["addon", "Using the skill"],
+};
+/** How many steps in a row are shown before the rest fold away. */
+const STEPS = 4;
+
 export const fileName = (path) => path.split(/[\\/]/).at(-1);
 
 export class Chat {
   /** `changed` is called when the window should be drawn again, `problem` with what went wrong. */
   constructor(agent, { changed, problem }) {
-    this.agent = agent.id;
+    /** How the app knows it: an agent, or a project and session. */
+    this.who = agent.who === undefined ? { agent: agent.id } : agent.who;
     this.name = agent.name;
     this.pronouns = agent.pronouns;
     this.transcripts = agent.transcripts;
@@ -68,15 +79,20 @@ export class Chat {
 
   /** Puts this chat on screen. */
   open(picture) {
-    this.hello.replaceChildren(face(this.name, picture), make("p", "", `Say hi to ${this.name}`));
+    this.greet(picture);
     if (!log.contains(this.log)) {
       log.replaceChildren(this.hello, this.log, this.typing);
       this.toEnd();
     }
   }
 
+  /** What's there before anything's been said. */
+  greet(picture) {
+    this.hello.replaceChildren(face(this.name, picture), make("p", "", `Say hi to ${this.name}`));
+  }
+
   async connect() {
-    if (this.connected) return;
+    if (this.connected || !this.who) return;
     this.connected = true;
     const updates = new Channel();
     updates.onmessage = (update) => {
@@ -89,7 +105,7 @@ export class Chat {
       if (!["text", "tool", "note"].includes(update.is)) this.changed();
     };
     try {
-      await invoke("open_chat", { agent: this.agent, updates });
+      await invoke("open_chat", { who: this.who, updates });
     } catch (error) {
       this.connected = false;
       this.problem(error);
@@ -150,6 +166,28 @@ export class Chat {
     });
   }
 
+  /** Something done in a project. Each gets a line, and long runs fold. */
+  step(name, on) {
+    if (!this.activity) {
+      this.add(make("div", "doings"));
+      this.activity = { element: this.log.lastElementChild, steps: [], open: false };
+      this.reply = null;
+    }
+    const now = this.activity;
+    const [picture, words] = WORK[name] ?? ["tool", `Using ${name.replace(/^mcp__/, "").replaceAll("_", " ")}`];
+    const line = make("div", "note", icon(picture), make("span", "", words, ...(on ? [" ", make("code", "", on)] : [])));
+    line.title = on;
+    now.steps.push(line);
+    const draw = () => {
+      const hidden = now.open ? 0 : Math.max(0, now.steps.length - STEPS);
+      now.element.replaceChildren(...(hidden ? [button("link", () => {
+        now.open = true;
+        draw();
+      }, `${hidden} more before this`)] : []), ...now.steps.slice(hidden));
+    };
+    draw();
+  }
+
   /** Tools used one after another share a line. */
   tool(name) {
     const [picture, words] = tool(name);
@@ -175,6 +213,8 @@ export class Chat {
         this.replying = true;
         this.reply = this.activity = null;
         if (update.id && this.mine.delete(update.id)) break;
+        // It started by itself, when something it left running ended.
+        if (update.from === "engine") break;
         if (update.from === "heartbeat") this.note(update.text, "heartbeat");
         else if (update.from !== "you") this.note(update.text, "bell");
         else this.said(update.text);
@@ -183,7 +223,8 @@ export class Chat {
         this.text(update.text);
         break;
       case "tool":
-        this.tool(update.name);
+        if (this.who.session) this.step(update.name, update.on);
+        else this.tool(update.name);
         break;
       case "note":
         this.note(update.text);
@@ -205,7 +246,8 @@ export class Chat {
       case "ended":
         this.connected = this.replying = false;
         this.reply = this.activity = null;
-        this.note("This chat has ended", "sleep");
+        // A session carries on with the next message.
+        if (!this.who.session) this.note("This chat has ended", "sleep");
         break;
       case "error":
         this.connected = this.replying = false;
@@ -222,7 +264,7 @@ export class Chat {
       this.note(refer("You're back in the same chat. They don't keep a record, so what was said isn't shown.", this.pronouns));
       return;
     }
-    const lines = await invoke("history", { agent: this.agent }).catch(this.problem);
+    const lines = await invoke("history", { who: this.who }).catch(this.problem);
     // What's said while that loads belongs after it.
     const now = this.log;
     const { reply, activity } = this;
@@ -231,6 +273,7 @@ export class Chat {
       if (from === this.name) this.add(make("div", "message", ...markdown(text)));
       else if (from === "heartbeat") this.note(text, "heartbeat");
       else if (from === "event") this.note(text, "bell");
+      else if (from === "tool" && this.who.session) this.step(...text.split(/: (.*)/s));
       else if (from === "tool") this.note(text, "tool");
       else if (from === "problem") this.ended(text);
       else this.said(text, files);
@@ -283,7 +326,7 @@ export class Chat {
 
   async do(request) {
     try {
-      await invoke("send", { agent: this.agent, request });
+      await invoke("send", { who: this.who, request });
       return true;
     } catch (error) {
       this.problem(error);

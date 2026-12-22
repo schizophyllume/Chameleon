@@ -7,6 +7,22 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+/// The files of the ones that come with Chameleon, by ID. They run as `chameleon addon run ID`.
+const OFFICIAL: [(&str, &[(&str, &str)]); 1] = [(
+    "network",
+    &[
+        ("addon.toml", include_str!("../../../addons/network/addon.toml")),
+        (
+            "skills/devices/SKILL.md",
+            include_str!("../../../addons/network/skills/devices/SKILL.md"),
+        ),
+    ],
+)];
+
+pub fn official(id: &str) -> bool {
+    OFFICIAL.iter().any(|(known, _)| *known == id)
+}
+
 /// `addon.toml`. The commands run in the add-on's folder, as the user.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,16 +94,39 @@ impl Home {
         self.path().join("skills")
     }
 
+    /// One of the user's own comes before an official one with the same ID, so they can change it.
     pub fn addon(&self, id: &str) -> io::Result<Addon> {
-        Addon::load(files::child(&self.addons_folder(), id)?)
+        let own = files::child(&self.addons_folder(), id)?;
+        match OFFICIAL.iter().find(|(known, _)| *known == id) {
+            Some((_, files)) if !own.join("addon.toml").is_file() => {
+                let folder = self.run().join("official").join(id);
+                for (name, text) in *files {
+                    let path = folder.join(name);
+                    if files::read(&path)? != *text {
+                        fs::create_dir_all(path.parent().unwrap_or(&folder))?;
+                        let written = files::write(&path, text);
+                        // The window and the background part can both be doing this.
+                        if files::read(&path)? != *text {
+                            written?;
+                        }
+                    }
+                }
+                Addon::load(folder)
+            }
+            _ => Addon::load(own),
+        }
     }
 
     /// Every add-on, and why any of them can't be read.
     pub fn addons(&self) -> io::Result<Vec<(String, io::Result<Addon>)>> {
         let names = files::list(&self.addons_folder())?.into_iter();
-        let folders =
-            names.filter(|name| self.addons_folder().join(name).join("addon.toml").is_file());
-        Ok(folders.map(|id| (id.clone(), self.addon(&id))).collect())
+        let mut ids: Vec<_> = names
+            .filter(|name| self.addons_folder().join(name).join("addon.toml").is_file())
+            .collect();
+        let official = OFFICIAL.iter().map(|(id, _)| id.to_string());
+        let official: Vec<_> = official.filter(|id| !ids.contains(id)).collect();
+        ids.extend(official);
+        Ok(ids.into_iter().map(|id| (id.clone(), self.addon(&id))).collect())
     }
 
     pub fn skills(&self) -> io::Result<Vec<Skill>> {
@@ -150,7 +189,14 @@ mod tests {
     fn adds_an_addon_or_skills() {
         let folder = tempfile::tempdir().unwrap();
         let home = Home::at(folder.path().join("home"));
-        assert!(home.addons().unwrap().is_empty());
+        let all = home.addons().unwrap();
+        assert_eq!(all.len(), OFFICIAL.len());
+        for (id, addon) in all {
+            let addon = addon.unwrap();
+            let command = format!("chameleon addon run {id}");
+            assert!(addon.commands().iter().all(|run| run.starts_with(&command)));
+            assert!(addon.skills().is_ok());
+        }
         let bell = folder.path().join("Door Bell");
         fs::create_dir_all(bell.join("skills/answer")).unwrap();
         fs::write(bell.join("skills/answer/SKILL.md"), "---\ndescription: a\n---\n").unwrap();
@@ -168,5 +214,10 @@ mod tests {
         let added = home.add(&bell.join("skills")).unwrap();
         assert_eq!(added, [Added::Skill { id: "answer".into() }]);
         assert_eq!(home.skills().unwrap()[0].about, "a");
+
+        let own = home.addons_folder().join("network");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("addon.toml"), "name = \"Mine\"\nabout = \"\"").unwrap();
+        assert_eq!(home.addon("network").unwrap().about.name, "Mine");
     }
 }

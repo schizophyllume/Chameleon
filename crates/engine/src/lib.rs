@@ -10,6 +10,7 @@ pub mod codex;
 pub mod models;
 pub mod pi;
 mod session;
+pub mod work;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -31,6 +32,21 @@ pub enum Event {
     Text(String),
     /// The agent started using a tool.
     Tool(String),
+    /// The same in a project, with what it's being used on.
+    Using {
+        tool: String,
+        on: String,
+    },
+    /// The engine wants a yes or no, sent back with [`Protocol::answer`]. `what` comes after
+    /// "wants to".
+    Ask {
+        id: String,
+        what: String,
+    },
+    /// That question doesn't matter any more.
+    Unask(String),
+    /// The engine's own ID for this chat, for carrying on with it later.
+    Chat(String),
     /// Something worth showing that isn't part of the reply.
     Notice(String),
     Usage(Usage),
@@ -74,6 +90,10 @@ pub trait Protocol: Send {
     /// Stops the current reply. It still ends with [`Event::Done`] or [`Event::Failed`].
     fn stop(&mut self) -> Step;
     fn receive(&mut self, message: &Value) -> Step;
+    /// Answers an [`Event::Ask`].
+    fn answer(&mut self, _id: &str, _allow: bool) -> Step {
+        Step::default()
+    }
 }
 
 /// One message to the agent.

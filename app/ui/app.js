@@ -1,8 +1,10 @@
 // The window: who's here, the open chat, and staying up to date. Everything else has its own file.
 import { Chat, fileName } from "./chat.js";
+import { fitPanels } from "./edges.js";
 import { icon } from "./icons.js";
 import { button, face, iconButton, invoke, make } from "./parts.js";
 import { drawPrograms } from "./programs.js";
+import { addProject, drawProject, drawProjects, isAsking, openLast, projectChat, setProjects, setTools } from "./projects.js";
 import { loadWords, refer, say, speakOf } from "./say.js";
 import { openSettings } from "./settings.js";
 import { clearSide, closeSetting, drawSide } from "./side.js";
@@ -19,13 +21,17 @@ let running = false;
 let set_up = false;
 /** The user's programs, or why they can't be listed. */
 let programs = { Ok: [] };
+let hasProjects = false;
 /** The ID of whoever is on screen. */
 let current;
 /** By ID. Chats are kept while the window is open. */
 const chats = new Map();
 const pictures = new Map();
 
-const chat = () => chats.get(current);
+/** Which tab is open: "agents" or "projects". */
+let tab = "agents";
+
+const chat = () => (tab === "projects" ? projectChat() : chats.get(current));
 /** Whether there's someone to talk to. */
 const isHere = (agent) => !agent.broken && (!agent.asleep || Boolean(agent.status));
 const find = (id) => agents.find((agent) => agent.id === id);
@@ -67,7 +73,31 @@ async function loadPicture(id) {
   draw();
 }
 
+function drawTabs(shown) {
+  $("tabs").hidden = !shown;
+  const make_tab = (id, picture, words, waiting) => {
+    const made = button("tab", () => openTab(id), icon(picture), make("span", "", words), ...(waiting ? [make("i")] : []));
+    made.title = waiting ? `${words}: someone has a question` : words;
+    made.setAttribute("role", "tab");
+    made.setAttribute("aria-selected", id === tab);
+    return made;
+  };
+  const focused = [...$("tabs").children].indexOf(document.activeElement);
+  $("tabs").replaceChildren(
+    make_tab("agents", "person", say("Agents"), agents.some((agent) => agent.status?.asks)),
+    make_tab("projects", "code", "Projects", isAsking()));
+  $("tabs").children[focused]?.focus();
+}
+
+async function openTab(id) {
+  leave();
+  tab = id;
+  drawNavEnd();
+  await (id === "projects" ? openLast() : arrive());
+}
+
 function drawAgents() {
+  if (tab === "projects") return drawProjects($("agents"));
   // Drawing again mustn't take the keyboard away from someone moving through the list.
   const focused = $("agents").contains(document.activeElement) && document.activeElement.dataset.id;
   $("agents").replaceChildren(...agents.map((agent) => {
@@ -90,7 +120,7 @@ function drawNavEnd() {
     return made;
   };
   $("nav-end").replaceChildren(
-    row("plus", say("New agent"), newAgent),
+    tab === "projects" ? row("folderPlus", "Add a project", addProject) : row("plus", say("New agent"), newAgent),
     row("settings", "Settings", () => openSettings(settingsChanged)));
 }
 
@@ -174,6 +204,11 @@ function drawFiles() {
 }
 
 function drawChat() {
+  fresh.hidden = tab === "projects";
+  if (tab === "projects") {
+    $("header-buttons").hidden = !chat();
+    return drawProject();
+  }
   const agent = find(current);
   const usable = Boolean(agent) && !agent.broken;
   $("composer").hidden = !usable || agent.asleep;
@@ -204,6 +239,7 @@ function drawChat() {
 }
 
 function draw() {
+  drawTabs(hasProjects);
   drawAgents();
   drawPrograms(programs, running, look, problem, () => openSettings(settingsChanged, "Programs"));
   drawChat();
@@ -220,18 +256,46 @@ const wakeButton = button("main", async () => {
 }, icon("wake"), "Wake up");
 $("sleeping").append(wakeButton);
 
-async function choose(id) {
+/** Before showing another chat. */
+function leave() {
   if (chat()) chat().draft = $("words").value;
-  current = id;
   closeSetting();
-  const agent = find(id);
-  if (!chats.has(id)) chats.set(id, new Chat(agent, { problem, changed: () => id === current && draw() }));
-  $("words").value = chat().draft;
+}
+
+/** Shows the chat that's now open. */
+async function arrive() {
+  $("words").value = chat()?.draft ?? "";
   draw();
   grow();
-  chat().toEnd();
-  if (running && isHere(agent)) await chat().connect();
+  chat()?.toEnd();
+  if (running && (tab === "projects" || isHere(find(current)))) await chat()?.connect();
   $("words").focus();
+}
+
+setTools({
+  problem,
+  draw,
+  look,
+  leave() {
+    leave();
+    if (tab !== "projects") {
+      tab = "projects";
+      drawNavEnd();
+    }
+  },
+  arrive,
+});
+
+async function choose(id) {
+  leave();
+  if (tab !== "agents") {
+    tab = "agents";
+    drawNavEnd();
+  }
+  current = id;
+  const agent = find(id);
+  if (!chats.has(id)) chats.set(id, new Chat(agent, { problem, changed: () => id === current && draw() }));
+  await arrive();
 }
 
 /** Shows someone and says something to them. */
@@ -255,6 +319,7 @@ addEventListener("agent-deleted", async ({ detail: id }) => {
 function showSide(shown) {
   $("side").hidden = !shown;
   panel.setAttribute("aria-expanded", shown);
+  fitPanels();
 }
 // In a small window it covers the chat, so it only opens when it's asked for.
 const small = matchMedia("(max-width: 860px)");
@@ -314,17 +379,23 @@ async function look() {
     agents.sort((a, b) => a.asleep - b.asleep);
     if (running && !was) $("banner").hidden = true;
     if (!running && was) problem("Chameleon stopped, so nobody can answer.");
+    hasProjects = setProjects(overview.projects);
+    if (!hasProjects && tab === "projects") {
+      tab = "agents";
+      drawNavEnd();
+      if (current) await arrive();
+    }
     if (current && !find(current)) {
       // A helper that's done, most likely.
       chats.delete(current);
       current = undefined;
-      if (agents.length) await choose(agents[0].id);
+      if (agents.length && tab === "agents") await choose(agents[0].id);
     }
     // Only when something changed, so selecting text and screen readers aren't disturbed.
     const now = JSON.stringify(overview);
     if (now !== seen) draw();
     seen = now;
-    if (running && current && isHere(find(current))) await chat().connect();
+    if (running && (tab === "projects" || (current && isHere(find(current))))) await chat()?.connect();
     // In the wizard, the model page offers it.
     if (!$("home").hidden) offerUpdates($("updates"), agents.map((agent) => agent.kind));
     return true;

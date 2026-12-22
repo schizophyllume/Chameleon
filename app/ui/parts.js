@@ -41,7 +41,7 @@ export function toggle(title, about, on, changed) {
   return make("label", "toggle", make("span", "", title, ...(about ? [make("small", "", about)] : [])), input);
 }
 
-const PRONOUNS = ["she/her", "he/him", "they/them"];
+const PRONOUNS = ["she/her", "he/him", "they/them", "it/its"];
 
 /**
  * Something to type or pick. With `later`, it can be left for them to decide, and `later` is

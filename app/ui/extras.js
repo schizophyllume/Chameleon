@@ -38,7 +38,9 @@ export function extraFields(chosen, changed, problem, ...more) {
     }
   }, icon("folderPlus"), "Add from a folder");
   draw();
-  return make("div", "stack", list, add, ...more);
+  return make("div", "stack", make("div", "kinds",
+    make("b", "", "Add-on"), make("span", "", refer("A small program that gives them something new: tools (an MCP server), messages from somewhere like Discord, or another kind of memory.")),
+    make("b", "", "Skill"), make("span", "", refer("Written instructions they read when they need them."))), list, add, ...more);
 }
 
 const SOONEST = { "": "Every time", "10m": "At most every 10 minutes", "1h": "At most every hour", "1d": "At most once a day" };
@@ -171,9 +173,12 @@ export async function getHelp(job, agent, say, source = null) {
   openAgent(await invoke("make_helper", { job, agent, source }), say);
 }
 
+/** What a helper can be asked for. */
+export const WISH = "What do you want? You can link a GitHub repo, or another harness and say which of its features you'd like.";
+
 /** Asks what someone wants, then makes a helper for it. */
 export function askHelper(job, agent, label, problem) {
-  const wish = box("textarea", { rows: 4, placeholder: "What do you want? A link to a project works too." });
+  const wish = box("textarea", { rows: 4, placeholder: WISH });
   wish.setAttribute("aria-label", "What do you want?");
   const go = button("main", () => wish.value.trim() ? getHelp(job, agent, wish.value.trim()).catch(problem) : wish.focus(), icon("helper"), "Get a helper");
   const ask = make("div", "stack", wish, go);
@@ -187,15 +192,12 @@ export function askHelper(job, agent, label, problem) {
 }
 
 /** The first thing an import helper is told. */
-export const BRING = "Bring their old notes, chats and keepsakes in, please.";
-
-/** Whether they have anywhere to put things from another app. */
-export const canBring = ({ memory, transcripts, keepsakes }) => memory !== "none" || transcripts || keepsakes;
+export const BRING = "Set them up from their old app, please.";
 
 export const fileName = (path) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
-/** Picks what to bring in from another app. `chosen` is the path so far, if it's shown until later. */
-export function bringFields(chosen, changed, problem) {
+/** Picks a folder or zip to bring someone in from. `chosen` is the path so far, if it's shown until later. */
+export function bringFields(title, chosen, changed, problem) {
   const picks = make("div", "pictures");
   const set = (path) => {
     chosen = path;
@@ -214,9 +216,9 @@ export function bringFields(chosen, changed, problem) {
     }
   }, icon(picture), name);
   const draw = () => picks.replaceChildren(...(chosen
-    ? [make("span", "given", icon("folder"), fileName(chosen), iconButton("close", "Don't bring it in", () => set(null)))]
+    ? [make("span", "given", icon("folder"), fileName(chosen), iconButton("close", "Don't import it", () => set(null)))]
     : [pick("folder", "Folder", { directory: true }), pick("archive", "Zip file", { filters: [{ name: "Zip files", extensions: ["zip"] }] })]));
   draw();
-  return make("div", "bring", make("b", "", refer("Bring their memories")),
-    make("small", "", refer("Their old notes, chats and keepsakes from another app, in a folder or a zip. A helper goes through it and asks before copying anything in.")), picks);
+  return make("div", "bring", make("b", "", title),
+    make("small", "", refer("Point to a folder or zip with their chats, notes and personality. A helper sets them up with you, and asks before bringing anything in.")), picks);
 }

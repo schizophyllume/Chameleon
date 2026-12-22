@@ -18,6 +18,7 @@ mod socket;
 mod tools;
 pub use tools::own as own_tools;
 pub mod wire;
+mod work;
 
 pub use programs::{running, services};
 pub use server::run;

@@ -2,7 +2,7 @@
 // in place of the panel, and choosing goes back.
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, field, heartbeatFields, iconButton, invoke, make, modelChoices, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
-import { askHelper, BRING, bringFields, canBring, extraFields, getHelp, openAgent, wakeFields } from "./extras.js";
+import { askHelper, BRING, bringFields, extraFields, getHelp, openAgent, wakeFields } from "./extras.js";
 import { refer } from "./say.js";
 import { updateOffer } from "./setup.js";
 import { isReviewed, reviewToggle, sayPrivate, toldFields } from "./told.js";
@@ -54,7 +54,7 @@ const EDITORS = {
     ...(agent.transcripts ? [toggle("Keep the record private", refer(sayPrivate(agent)), agent.private_transcripts, (on) => save("private_transcripts", on))] : []),
     ...(agent.memory === "none" || agent.memory_addon ? [] : [reviewToggle(agent, (on) => save("background_review", on))]),
     askHelper("memory", agent.id, "Build a custom one", problem),
-    ...(canBring(agent) ? [bringFields(null, (source) => getHelp("import", agent.id, BRING, source), problem)] : []),
+    bringFields("Import from another app", null, (source) => getHelp("import", agent.id, BRING, source), problem),
   ],
   extras(agent, save, problem) {
     let now = agent;
@@ -82,8 +82,8 @@ const EDITORS = {
     return [
       ...pronounFields(pronouns, (now, theirs) => ([pronouns, later] = [now, theirs]), later),
       field(refer("Who they are"), words),
-      ...(agent.helps ? [] : [toggle(refer("Let them edit this"), "You see each change.", can_edit_self, (on) => (can_edit_self = on))]),
-      button("main", async () => !words.disabled && (await savePronouns()) && (await save("can_edit_self", can_edit_self, true)) && save("soul", words.value), "Save"),
+      ...(agent.helps ? [] : [toggle(refer("Let them edit this"), "", can_edit_self, (on) => (can_edit_self = on))]),
+      button("main", async () => !words.disabled && (await savePronouns()) && (can_edit_self === agent.can_edit_self || (await save("can_edit_self", can_edit_self, true))) && save("soul", words.value), "Save"),
     ];
   },
   told: (agent, save, problem, edit) => [toldFields({
@@ -92,6 +92,7 @@ const EDITORS = {
     pages: { name: () => edit("soul"), soul: () => edit("soul") },
     problem,
     time: { on: agent.tell_time, about: "Starts with the next message.", changed: (on) => save("tell_time", on, true) },
+    tools: { off: agent.tools_off, kind: agent.kind, changed: (off) => save("tools_off", off, true) },
   })],
 };
 const TITLES = { extras: "Add-ons and skills", wake: "Wakes for", model: "Model", memory: "Memory", cache: "Cache kept for", heartbeat: "Heartbeat", access: "Can touch", soul: "Personality", told: "What they're told" };
@@ -102,6 +103,29 @@ const STARTS = {
   model: NEXT_CHAT, memory: NEXT_CHAT, extras: NEXT_CHAT, cache: NEXT_CHAT, soul: NEXT_CHAT, told: NEXT_CHAT,
   access: "Taking something away works at once. Anything new starts with their next new chat.",
 };
+
+/** Everything ever used, and the last reply. */
+export function tokensCard(tokens, usage) {
+  const all = tokens.input + tokens.output;
+  const card = make("div", "card tokens",
+    make("div", "tokens-top", icon("tokens"), "Lifetime tokens"),
+    make("strong", "", all < 100000 ? number(all) : short(all)));
+  card.querySelector("strong").title = number(all);
+  if (all) {
+    const parts = [["From cache", tokens.cached], ["New", tokens.input - tokens.cached], [refer("Written by them"), tokens.output]];
+    const bar = make("div", "bar", ...parts.map(([, value]) => {
+      const part = make("i");
+      part.style.flexGrow = value;
+      return part;
+    }));
+    const key = make("dl", "", ...parts.map(([name, value]) =>
+      make("div", "", make("dt", "", name), make("dd", "", value < 100000 ? number(value) : short(value)))));
+    const since = new Date(tokens.since * 1000).toLocaleDateString([], { dateStyle: "medium" });
+    card.append(bar, key, make("small", "", `Since ${since}`));
+    if (usage) card.append(make("small", "", `Last reply: ${number(usage.input)} in, ${number(usage.output)} out`));
+  } else card.append(make("small", "", "None yet"));
+  return card;
+}
 
 export function drawSide(agent, usage, saved) {
   if (open === agent.id) return;
@@ -178,34 +202,14 @@ export function drawSide(agent, usage, saved) {
   const trouble = agent.status?.problem ?? (beat?.problem && `Last heartbeat: ${beat.problem}`);
   if (trouble) cards.unshift(make("div", "card warning", icon("problem"), make("p", "", trouble)));
 
-  const tokens = agent.status?.tokens;
-  if (tokens) {
-    const all = tokens.input + tokens.output;
-    const card = make("div", "card tokens",
-      make("div", "tokens-top", icon("tokens"), "Lifetime tokens"),
-      make("strong", "", all < 100000 ? number(all) : short(all)));
-    card.querySelector("strong").title = number(all);
-    if (all) {
-      const parts = [["From cache", tokens.cached], ["New", tokens.input - tokens.cached], [refer("Written by them"), tokens.output]];
-      const bar = make("div", "bar", ...parts.map(([, value]) => {
-        const part = make("i");
-        part.style.flexGrow = value;
-        return part;
-      }));
-      const key = make("dl", "", ...parts.map(([name, value]) =>
-        make("div", "", make("dt", "", name), make("dd", "", value < 100000 ? number(value) : short(value)))));
-      const since = new Date(tokens.since * 1000).toLocaleDateString([], { dateStyle: "medium" });
-      card.append(bar, key, make("small", "", `Since ${since}`));
-      if (usage) card.append(make("small", "", `Last reply: ${number(usage.input)} in, ${number(usage.output)} out`));
-    } else card.append(make("small", "", "None yet"));
-    cards.push(card);
-  }
+  if (agent.status?.tokens) cards.push(tokensCard(agent.status.tokens, usage));
   if (!agent.helps) cards.push(button("row manage", () => manage(agent, saved), icon("settings"), make("b", "", `Manage ${agent.name}`), icon("next")));
   place.replaceChildren(...cards);
 }
 
 const sure = document.getElementById("sure");
-function ask(words, ...rest) {
+/** A question or some choices, in a box over everything. */
+export function askInBox(words, ...rest) {
   const title = make("h2", "", words);
   title.id = "sure-title";
   sure.setAttribute("aria-labelledby", title.id);
@@ -231,7 +235,7 @@ function manage(agent, saved) {
   };
   const close = iconButton("close", "Close", () => sure.close());
   close.classList.add("dialog-close");
-  ask(`Manage ${agent.name}`, close, make("div", "rows",
+  askInBox(`Manage ${agent.name}`, close, make("div", "rows",
     agent.asleep ? row("wake", "Wake up", "", sleep)
       : row("sleep", "Put to sleep", "Everything they have is kept. Nothing runs until you wake them.", sleep),
     row("remove", "Delete", "Permanent.", () => sureToDelete(agent))), wrong);
@@ -255,7 +259,7 @@ function sureToDelete(agent) {
       go.disabled = keep.disabled = false;
     }
   }, icon("remove"), "Delete");
-  ask(`Delete ${agent.name}?`,
+  askInBox(`Delete ${agent.name}?`,
     make("p", "", make("b", "", "This is permanent. "), refer("Their memory, keepsakes and past chats go too, and so do any helpers made for them.")),
     wrong, make("div", "answers", go, keep));
   keep.focus();

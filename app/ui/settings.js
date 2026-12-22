@@ -76,9 +76,34 @@ function youSettings(problem) {
   return place;
 }
 
+export const projectsToggle = (on, changed) => toggle("Show the Projects tab",
+  "Claude Code or Codex in your folders, a session at a time, with their own tools and your settings for them.", on, changed);
+
+function projectSettings(problem, changed) {
+  const place = make("div", "stack", make("p", "quiet waiting", "Checking"));
+  const warning = make("p", "quiet", "Turning it off stops any that are working. Nothing's deleted.");
+  invoke("overview").then(({ projects }) => {
+    warning.hidden = !projects;
+    place.replaceChildren(projectsToggle(Boolean(projects), async (on, input) => {
+      input.disabled = true;
+      try {
+        await invoke("use_projects", { on });
+        warning.hidden = !on;
+        changed();
+      } catch (error) {
+        input.checked = !on;
+        problem(error);
+      }
+      input.disabled = false;
+    }), warning);
+  }, problem);
+  return place;
+}
+
 const SECTIONS = {
   Look: ["look", lookSettings],
   You: ["person", youSettings],
+  Projects: ["code", projectSettings],
   Programs: ["power", programSettings],
   Words: ["words", wordSettings],
   "Start-up": ["spark", startSettings],

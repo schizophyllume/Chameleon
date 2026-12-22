@@ -164,7 +164,7 @@ impl Talk {
                 print!("{}: ", self.name);
             }
             Update::Text { text } => print!("{text}"),
-            Update::Tool { name } => {
+            Update::Tool { name, .. } => {
                 println!("\n[using {}]", name.trim_start_matches("mcp__chameleon__"));
             }
             Update::Note { text } => println!("\n[{text}]"),

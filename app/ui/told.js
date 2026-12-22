@@ -33,7 +33,11 @@ async function copyText(text) {
 }
 
 /** Whose words a part is. */
-function whose({ by: { who, name }, usual, can_change }) {
+function whose({ by: { who, name }, usual, can_change, tools }) {
+  if (tools.length) {
+    const off = tools.filter(({ on }) => on === false).length;
+    return off ? `${off} off` : "All on";
+  }
   if (who === "engine") return `Added by ${name}, can't be changed`;
   if (who === "addon") return "From the add-on";
   if (who === "agent") return refer("Written by them");
@@ -46,9 +50,9 @@ function whose({ by: { who, name }, usual, can_change }) {
  * Every part, each opening to its text. `change` gets its ID and new words, or null for the usual
  * ones, and gives whether that worked. `pages` opens where a part of the user's own is changed.
  * With `live`, words count as they're typed. `time` is whether every message says when it was
- * sent, and how to change that.
+ * sent, and how to change that. `tools` is which ones are off, how to change that, and the engine.
  */
-export function toldFields({ load, change, pages, problem, live, time }) {
+export function toldFields({ load, change, pages, problem, live, time, tools }) {
   const list = make("div", "told", make("p", "quiet waiting", "Putting it together"));
   let all = "";
   let plain = false;
@@ -72,6 +76,26 @@ export function toldFields({ load, change, pages, problem, live, time }) {
     all = parts.map(({ id, text }) => (id === "tools" ? `# Tools\n${text}` : text.trim())).filter(Boolean).join("\n\n");
     list.replaceChildren(...(plain ? [make("pre", "all", all)] : parts.map(drawPart)));
   }, problem);
+  const drawTools = (all) => {
+    const isOn = (name) => all.some((tool) => tool.name === name && tool.on);
+    const filesOff = ["list_folder", "read_file", "write_file", "edit_file"].some((name) => all.some((tool) => tool.name === name && !tool.on));
+    const notes = [
+      filesOff && isOn("run_command") && refer("They can still get to files with run_command."),
+      tools.kind === "antigravity" && "Antigravity's own tools can't be turned off.",
+    ].filter(Boolean);
+    return [...all.map(({ name, about, on }) => {
+      if (on === null) return make("div", "", make("b", "", name), make("small", "", about));
+      const made = toggle(name, about, on, async (now, input) => {
+        input.disabled = true;
+        const off = [...tools.off.filter((one) => one !== name), ...(now ? [] : [name])];
+        if (await tools.changed(off)) tools.off = off;
+        await draw();
+        list.querySelector(`[data-tool="${name}"]`)?.focus();
+      });
+      made.querySelector("input").dataset.tool = name;
+      return made;
+    }), ...notes.map((note) => make("p", "quiet", note))];
+  };
   const drawPart = (part, at) => {
     const inside = make("div", "stack");
     const save = async (text) => (await change(part.id, text)) && draw();
@@ -79,6 +103,7 @@ export function toldFields({ load, change, pages, problem, live, time }) {
     /** Words that are the usual ones aren't an edit. */
     const edited = (text) => (text.trim() === (part.usual ?? written).trim() ? null : text);
     const show = () => {
+      if (part.tools.length) return inside.replaceChildren(...drawTools(part.tools));
       const page = pages[part.id];
       inside.replaceChildren(make("pre", "", part.text || "Left out"), ...(page || part.can_change || part.id === "you" ? [make("div", "answers",
         ...(page ? [button("quiet-button", page, "Change")] : []),

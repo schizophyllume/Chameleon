@@ -9,6 +9,7 @@ use chameleon_core::profile::{Home, Profile};
 use chameleon_core::wake::Event;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -58,7 +59,7 @@ impl Whose {
         let mut command = shell::command(text);
         command
             .current_dir(&addon.folder)
-            .env("PATH", chameleon_engine::path())
+            .env("PATH", path())
             .env("CHAMELEON_HOME", self.home.path())
             .env("CHAMELEON_AGENT", &self.agent)
             .env("CHAMELEON_DATA", &self.data)
@@ -77,6 +78,14 @@ impl Whose {
         fs::create_dir_all(&folder)?;
         fs::File::options().create(true).append(true).open(folder.join(format!("{}.log", addon.id)))
     }
+}
+
+/// This `chameleon` comes first, for the add-ons that come with it.
+fn path() -> OsString {
+    let usual = chameleon_engine::path();
+    let own = std::env::current_exe().ok().and_then(|own| Some(own.parent()?.to_owned()));
+    let folders = own.into_iter().chain(std::env::split_paths(&usual));
+    std::env::join_paths(folders).unwrap_or(usual)
 }
 
 /// Runs a command to its end and returns what it printed.

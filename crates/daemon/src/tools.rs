@@ -113,7 +113,17 @@ fn prefix(addon: &Addon) -> String {
     format!("{}__", addon.id.chars().map(plain).collect::<String>())
 }
 
-/// Every tool Chameleon itself gives an agent.
+/// An add-on's tool as the user is asked about it, with what it's given on lines of their own.
+fn used(addon: &Addon, tool: &str, arguments: &Value) -> String {
+    let mut what = format!("use {tool} from {}", addon.about.name);
+    for (key, value) in arguments.as_object().into_iter().flatten() {
+        let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+        what.push_str(&format!("\n{key}: {value}"));
+    }
+    what
+}
+
+/// Every tool Chameleon itself has for an agent, including any the user turned off.
 pub fn own(profile: &Profile) -> Vec<Value> {
     let mut tools = vec![];
     if profile.skills().is_ok_and(|skills| !skills.is_empty()) {
@@ -142,6 +152,10 @@ pub fn own(profile: &Profile) -> Vec<Value> {
         let about = "Copy old chats into the record of the agent you're helping. The user is \
                      asked. Any that are already there are skipped.";
         tools.push(tool("bring_in_chats", about, &[path, which]));
+        let whole = ("text", "All of it, in the words it was written in", true);
+        let about = "Give the agent you're helping their old personality, in place of what's \
+                     there. The user is asked.";
+        tools.push(tool("bring_in_personality", about, &[whole]));
         tools.push(tool(
             "bring_in_keepsake",
             "Copy something into the keepsakes of the agent you're helping. The user is asked.",
@@ -382,6 +396,7 @@ impl Tools<'_> {
         }
         let mut tools = self.of_addons().await;
         tools.extend(own(&self.profile));
+        tools.retain(|tool| self.profile.settings.can_use(tool["name"].as_str().unwrap_or("")));
         tools
     }
 
@@ -457,9 +472,9 @@ impl Tools<'_> {
         for addon in self.profile.addons()? {
             let Some(tool) = name.strip_prefix(&prefix(&addon)) else { continue };
             let Some(server) = self.server(&addon).await? else { continue };
-            let what = format!("{}: {tool} {arguments}", addon.about.name);
+            let what = used(&addon, tool, arguments);
             self.may(what.clone(), &what, (name, arguments)).await?;
-            self.agent.send(Command::Did(what));
+            self.agent.send(Command::Did(format!("{}: {tool} {arguments}", addon.about.name)));
             return server.call(tool, arguments).await.map(Some);
         }
         Ok(None)
@@ -572,6 +587,21 @@ impl Tools<'_> {
     }
 
     /// Always asks, whatever the settings say.
+    async fn bring_in_personality(&self, new: &str) -> io::Result<String> {
+        if new.is_empty() {
+            return Err(invalid("there's nothing in it"));
+        }
+        let theirs = self.helped()?;
+        let name = &theirs.settings.name;
+        let mut what = format!("make this {name}'s personality");
+        theirs.soul()?.trim().lines().for_each(|line| what.push_str(&format!("\n- {line}")));
+        new.lines().for_each(|line| what.push_str(&format!("\n+ {line}")));
+        self.agent.ask(what, None).await?;
+        self.helped()?.change(Setting::Soul(new.into()))?;
+        self.agent.send(Command::Did(format!("gave {name} their old personality")));
+        Ok(format!("saved, from {name}'s next chat"))
+    }
+
     async fn bring_in_keepsake(&self, new: NewKeepsake<'_>) -> io::Result<String> {
         let theirs = self.helped()?;
         let name = &theirs.settings.name;
@@ -662,7 +692,7 @@ impl Tools<'_> {
                 let addons = self.profile.addons()?;
                 let used = addons.iter().find_map(|addon| {
                     let tool = name.strip_prefix(&prefix(addon))?;
-                    Some(format!("{}: {tool} {arguments}", addon.about.name))
+                    Some(used(addon, tool, arguments))
                 });
                 return Ok(used);
             }
@@ -690,6 +720,10 @@ impl Tools<'_> {
         };
         if self.review && !of_memory(&self.profile).iter().any(|tool| tool["name"] == name) {
             return Err(invalid("background review only has the memory tools"));
+        }
+        // Background review has its own switch.
+        if !self.review && !self.profile.settings.can_use(name) {
+            return Err(invalid("the user turned that off"));
         }
         // These can wait for the user, so they don't hold the lock below while they do.
         match name {
@@ -719,6 +753,10 @@ impl Tools<'_> {
             }
             "bring_in_chats" if imports(&self.profile) => {
                 let done = self.bring_in_chats(required("path")?, required("which")?).await?;
+                return Ok(vec![text(done)]);
+            }
+            "bring_in_personality" if imports(&self.profile) => {
+                let done = self.bring_in_personality(required("text")?.trim()).await?;
                 return Ok(vec![text(done)]);
             }
             "bring_in_keepsake" if imports(&self.profile) => {
@@ -947,6 +985,7 @@ pub mod tests {
     use super::*;
     use crate::wire::Update;
     use chameleon_core::access::Access;
+    use chameleon_core::helpers::Job;
     use chameleon_core::profile::{Cache, EngineSettings, Home, MemoryStyle, NewAgent, Settings};
     use std::fs;
 
@@ -961,6 +1000,7 @@ pub mod tests {
             cache: Cache::Long,
             addons: vec![],
             skills: vec![],
+            tools_off: vec![],
             missed: Missed::Keep,
             pronouns: None,
             asleep: false,
@@ -1056,6 +1096,34 @@ pub mod tests {
         }
         let saved = agent.profile().unwrap().settings.heartbeat.unwrap();
         assert_eq!((saved.message.as_str(), saved.every), ("wander", heartbeat.every));
+    }
+
+    #[tokio::test]
+    async fn a_tool_thats_off_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let access = Access { shell: true, ask: Ask::Never, ..Access::default() };
+        let agent = agent(folder.path(), access);
+        let shown = async |review: bool| {
+            let profile = agent.profile().unwrap();
+            let tools = Tools { agent: &agent, profile, review }.list().await;
+            tools.iter().map(|tool| tool["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let uses = [
+            ("remember", json!({"text": "likes rain"})),
+            ("run_command", json!({"command": "echo hi"})),
+        ];
+        for (name, arguments) in &uses {
+            assert!(call(&agent, name, arguments.clone()).await.0);
+            assert!(shown(false).await.iter().any(|tool| tool == name));
+        }
+        let off = uses.iter().map(|(name, _)| name.to_string()).collect();
+        agent.profile().unwrap().change(Setting::ToolsOff(off)).unwrap();
+        for (name, arguments) in &uses {
+            assert!(!call(&agent, name, arguments.clone()).await.0, "{name}");
+            assert!(shown(false).await.iter().all(|tool| tool != name));
+        }
+        assert!(call(&agent, "list_keepsakes", json!({})).await.0);
+        assert!(shown(true).await.contains(&"remember".to_owned()));
     }
 
     #[tokio::test]
@@ -1166,6 +1234,29 @@ pub mod tests {
             assert_eq!(saved, allow);
             assert_eq!(mine.join("a.txt").exists(), allow);
         }
+
+        // Bringing someone's personality in shows the old one, and needs a yes too.
+        let moth = agent.profile().unwrap();
+        moth.clone().change(Setting::Soul("Loud.".into())).unwrap();
+        let helper = agent.home.make_helper(Job::Import, &moth.id(), Some(&mine)).unwrap();
+        let helper = Agent::start(agent.home.clone(), helper.id(), "chameleon".into());
+        for allow in [false, true] {
+            let (mut updates, _) = helper.follow();
+            let answering = async {
+                loop {
+                    if let Ok(Update::Ask { ask, what, .. }) = updates.recv().await {
+                        assert!(what.contains("- Loud.\n+ Quiet."), "{what}");
+                        return helper.answer(ask, allow);
+                    }
+                }
+            };
+            let bringing = call(&helper, "bring_in_personality", json!({"text": "Quiet."}));
+            tokio::join!(bringing, answering);
+            let now = if allow { "Quiet." } else { "Loud." };
+            assert_eq!(moth.soul().unwrap().trim(), now);
+        }
+        let not_theirs = call(&agent, "bring_in_personality", json!({"text": "x"})).await;
+        assert!(!not_theirs.0, "only an import helper can");
 
         // Stopping counts as no.
         let (mut updates, _) = agent.follow();

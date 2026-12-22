@@ -46,6 +46,16 @@ pub struct Part {
     /// What to change, if that's not `text`: `{date}` and `{time}` aren't filled in here.
     pub words: Option<String>,
     pub can_change: bool,
+    /// What `text` lists, for the part about tools.
+    pub tools: Vec<Tool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Tool {
+    pub name: String,
+    pub about: String,
+    /// None if it can't be turned off here.
+    pub on: Option<bool>,
 }
 
 impl Part {
@@ -59,6 +69,7 @@ impl Part {
             usual: None,
             words: None,
             can_change,
+            tools: vec![],
         }
     }
 }
@@ -81,15 +92,26 @@ pub fn parts(
     you: &You,
     told: &[(String, String)],
 ) -> io::Result<Vec<Part>> {
-    let settings = &profile.settings;
+    let settings = &profile.settings.clone().in_effect();
+    // The ones that are on, such as "`keep` and `open_keepsake`".
+    let named = |tools: &[&str]| {
+        let on = tools.iter().filter(|tool| settings.can_use(tool));
+        let on: Vec<_> = on.map(|tool| format!("`{tool}`")).collect();
+        match on.split_last() {
+            Some((last, [])) => Some(last.clone()),
+            Some((last, others)) => Some(format!("{} and {last}", others.join(", "))),
+            None => None,
+        }
+    };
     let mut parts = vec![];
     let mut name = match profile.can_choose(Own::Name) {
+        true if !settings.can_use("choose_name") => "You don't have a name yet.".into(),
         true => "You don't have a name yet. When you know what you'd like to be called, choose it \
                  with `choose_name`."
             .into(),
         false => format!("Your name is {}.", settings.name),
     };
-    if profile.can_choose(Own::Pronouns) {
+    if profile.can_choose(Own::Pronouns) && settings.can_use("change_pronouns") {
         name.push_str(" Your pronouns are yours to choose too, with `change_pronouns`.");
     } else if let Some(pronouns) = &settings.pronouns {
         name.push_str(&format!(" Your pronouns are {pronouns}."));
@@ -116,7 +138,8 @@ pub fn parts(
         }
         parts.push(part);
     };
-    if settings.access.any() {
+    let files = named(&["list_folder", "read_file", "write_file", "edit_file"]);
+    if settings.access.any() && (settings.access.shell || files.is_some()) {
         ours(
             "computer",
             "Your computer",
@@ -130,7 +153,7 @@ pub fn parts(
         ours("events", "Things that happen", events(settings));
     }
     let skills = profile.skills()?;
-    if !skills.is_empty() {
+    if !skills.is_empty() && settings.can_use("read_skill") {
         let mut text = "# Skills\nWhen one fits, read it first with `read_skill`:\n".to_owned();
         for skill in skills {
             text.push_str(&format!("- {}: {}\n", skill.id, skill.about));
@@ -138,32 +161,47 @@ pub fn parts(
         ours("skills", "Skills", text);
     }
     if settings.keepsakes {
-        let text = "# Keepsakes\nYou have a folder of your own for things you want to hold on to: \
-                    pictures, moments, letters. What goes in is up to you. Use `keep`, \
-                    `list_keepsakes` and `open_keepsake`.";
-        ours("keepsakes", "Keepsakes", text.into());
+        let tools = named(&["keep", "list_keepsakes", "open_keepsake"]);
+        if let Some(tools) = tools {
+            let text = format!(
+                "# Keepsakes\nYou have a folder of your own for things you want to hold on to: \
+                 pictures, moments, letters. What goes in is up to you. Use {tools}."
+            );
+            ours("keepsakes", "Keepsakes", text);
+        }
     }
-    if profile.records().is_some() {
-        let text = "# Records\nEvery chat you have is kept word for word. When you want to know \
-                    what was really said, look with `search_records` and `read_record`.";
-        ours("records", "Records", text.into());
+    if let (Some(_), Some(tools)) = (profile.records(), named(&["search_records", "read_record"])) {
+        let text = format!(
+            "# Records\nEvery chat you have is kept word for word. When you want to know what was \
+             really said, look with {tools}."
+        );
+        ours("records", "Records", text);
     }
     let memory = profile.memory();
     if let Some(memory) = &memory {
         let mut text =
             "# Memory\nYou forget each chat when it ends. What's in <memory> stays, and \
-                        you see it at the start of every chat. Add to it with `remember` and \
-                        change it with `revise_memory`.\n"
+                        you see it at the start of every chat."
                 .to_owned();
-        if memory.has_archive() {
-            text.push_str(
+        let (add, revise) = (settings.can_use("remember"), settings.can_use("revise_memory"));
+        text.push_str(match (add, revise) {
+            (true, true) => " Add to it with `remember` and change it with `revise_memory`.\n",
+            (true, false) => " Add to it with `remember`.\n",
+            (false, true) => " Change it with `revise_memory`.\n",
+            (false, false) => "\n",
+        });
+        let look = named(&["search_archive", "read_archive"]);
+        if let Some(look) = look.filter(|_| memory.has_archive()) {
+            text.push_str(&format!(
                 "You also have an archive for longer or older things. You only see it when you \
-                 look, with `search_archive` and `read_archive`.\n",
-            );
+                 look, with {look}.\n"
+            ));
         }
         text.push_str(if profile.is_reviewed() {
             "After a chat goes quiet, a copy of you reads it over and saves what you missed. \
              You're shown what it changed."
+        } else if !add && !revise {
+            "Only the user changes it."
         } else {
             "Your memory is up to you: nobody else saves things for you."
         });
@@ -252,15 +290,20 @@ fn events(settings: &Settings) -> String {
         }
     }
     text.push_str(match settings.missed {
+        Missed::Keep if !settings.can_use("read_missed") => {
+            "Anything else that comes in is shown to you next time you're up.\n"
+        }
         Missed::Keep => {
             "Anything else that comes in is shown to you next time you're up, and kept in \
              `read_missed`.\n"
         }
         Missed::Drop => "Anything else that comes in is dropped, and you won't see it.\n",
     });
-    text.push_str(
-        "If you'd like another rule or a different one, `suggest_wake_rule` asks the user.",
-    );
+    if settings.can_use("suggest_wake_rule") {
+        text.push_str(
+            "If you'd like another rule or a different one, `suggest_wake_rule` asks the user.",
+        );
+    }
     text
 }
 
@@ -353,5 +396,21 @@ mod tests {
         assert_eq!(edited.usual, Some(usual));
         assert_eq!(edited.words.as_deref(), Some("It's {date}."));
         assert!(!edited.text.contains('{'), "{}", edited.text);
+    }
+
+    #[test]
+    fn a_tool_thats_off_isnt_mentioned() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut moth = Home::at(folder.path()).create(agent("Moth")).unwrap();
+        let mut off = vec![];
+        let tools = "keep open_keepsake list_keepsakes remember search_archive read_archive \
+                     revise_memory search_records read_record";
+        for tool in tools.split_whitespace() {
+            assert!(write(&moth, &You::default(), &[]).unwrap().contains(&format!("`{tool}`")));
+            off.push(tool.to_owned());
+            moth.settings.tools_off = off.clone();
+            let told = write(&moth, &You::default(), &[]).unwrap();
+            assert!(!told.contains(&format!("`{tool}`")), "{told}");
+        }
     }
 }

@@ -17,6 +17,8 @@ pub const TERMS: [&str; 4] = [
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Whether the window has a tab for them.
+    pub projects: bool,
     pub you: You,
     pub words: Words,
 }
@@ -129,7 +131,7 @@ mod tests {
         assert_eq!(Config::load(&home).unwrap(), Config::default());
         let words = Words { agent: "bee".into(), agents: "bees".into() };
         let you = You { name: Some("Robin".into()), pronouns: Some("they/them".into()) };
-        let config = Config { you, words };
+        let config = Config { projects: true, you, words };
         config.save(&home).unwrap();
         assert_eq!(Config::load(&home).unwrap(), config);
     }

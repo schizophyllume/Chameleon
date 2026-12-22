@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod projects;
 mod theme;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -13,7 +14,7 @@ use chameleon_core::config::{Config, TERMS, Words, You};
 use chameleon_core::files::slug;
 use chameleon_core::heartbeat::Heartbeat;
 use chameleon_core::helpers::{Helps, Job};
-use chameleon_core::instructions::{self, By, Changes, Part as Told};
+use chameleon_core::instructions::{self, By, Changes, Part as Told, Tool};
 use chameleon_core::missed::Missed;
 use chameleon_core::oldchats::is_old;
 use chameleon_core::profile::{
@@ -30,7 +31,7 @@ use chameleon_daemon::wire::{
 };
 use chameleon_daemon::{ask, connect, container};
 use chameleon_engine::models::Model;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -48,10 +49,18 @@ fn words(error: impl ToString) -> String {
 
 struct App {
     home: Home,
-    /// One open chat for each agent the user has looked at.
-    chats: Mutex<HashMap<String, mpsc::UnboundedSender<Do>>>,
+    /// One open chat for each agent and session the user has looked at.
+    chats: Mutex<HashMap<Who, mpsc::UnboundedSender<Do>>>,
     /// What's being installed or signed in to.
     setting_up: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// Whose chat it is.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(untagged)]
+enum Who {
+    Agent { agent: String },
+    Work { project: String, session: String },
 }
 
 #[derive(Serialize)]
@@ -85,6 +94,7 @@ struct Card {
     /// The add-on that takes the place of the built-in memory.
     memory_addon: Option<String>,
     skills: Vec<String>,
+    tools_off: Vec<String>,
     wake: Vec<Rule>,
     missed: Missed,
     helps: Option<Helps>,
@@ -102,6 +112,8 @@ struct Overview {
     agents: Vec<Card>,
     /// Or why there's no list.
     programs: Programs,
+    /// None if they're off, or why there's no list.
+    projects: Option<Result<Vec<projects::Card>>>,
 }
 
 fn engine(settings: EngineSettings) -> (&'static str, Option<String>) {
@@ -118,11 +130,10 @@ fn engine(settings: EngineSettings) -> (&'static str, Option<String>) {
 async fn overview(app: State<'_, App>) -> Result<Overview> {
     let status = chameleon_daemon::status(&app.home).await.map_err(words)?;
     let running = status.is_some();
-    let mut statuses: HashMap<_, _> = status
-        .into_iter()
-        .flat_map(|status| status.agents)
-        .map(|agent| (agent.id.clone(), agent))
-        .collect();
+    let (theirs, work) = status.map(|status| (status.agents, status.work)).unwrap_or_default();
+    let projects = projects::overview(&app.home, work);
+    let mut statuses: HashMap<_, _> =
+        theirs.into_iter().map(|agent| (agent.id.clone(), agent)).collect();
     let ids = match app.home.agents() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => vec![],
         ids => ids.map_err(words)?,
@@ -136,7 +147,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     Some(addon) => addon.about.name.clone(),
                     None => id.clone(),
                 };
-                let settings = profile.settings;
+                let settings = profile.settings.in_effect();
                 let addon_names = settings.addons.iter().map(named).collect();
                 let memory_addon = addons.into_iter().find(|addon| addon.about.replaces_memory);
                 let can_choose_model = settings.engine.has_model_setting();
@@ -175,6 +186,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     addon_names,
                     memory_addon: memory_addon.map(|addon| addon.about.name),
                     skills: settings.skills,
+                    tools_off: settings.tools_off,
                     wake: settings.wake,
                     missed: settings.missed,
                     helps: settings.helps,
@@ -207,6 +219,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                 addon_names: vec![],
                 memory_addon: None,
                 skills: vec![],
+                tools_off: vec![],
                 wake: vec![],
                 missed: Missed::Keep,
                 helps: None,
@@ -216,7 +229,8 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
         }
     });
     let programs = program_states(&app.home, running).await;
-    Ok(Overview { running, set_up: app.home.is_set_up(), agents: agents.collect(), programs })
+    let (set_up, agents) = (app.home.is_set_up(), agents.collect());
+    Ok(Overview { running, set_up, agents, programs, projects })
 }
 
 /// The programs the user can turn on and off, and whether they're running.
@@ -380,27 +394,38 @@ fn tell(home: &Home, profile: &Profile, soul: &str, changes: &Changes) -> io::Re
     let (mut parts, after) = added::by(&profile.settings.engine);
     parts.extend(instructions::parts(profile, soul, changes, &you, &told)?);
     parts.extend(after);
-    let tool = |tool: &serde_json::Value| {
+    let tool = |tool: serde_json::Value| {
         let part = |name: &str| tool[name].as_str().unwrap_or_default().to_owned();
-        format!("{}: {}", part("name"), part("description"))
+        let name = part("name");
+        Tool { on: Some(profile.settings.can_use(&name)), about: part("description"), name }
     };
-    let mut tools: Vec<_> = chameleon_daemon::own_tools(profile).iter().map(tool).collect();
+    let mut tools: Vec<_> = chameleon_daemon::own_tools(profile).into_iter().map(tool).collect();
     let theirs = addons.iter().filter(|addon| addon.about.tools.is_some());
-    tools.extend(theirs.map(|addon| format!("(and the ones from {})", addon.about.name)));
+    tools.extend(theirs.map(|addon| Tool {
+        name: addon.about.name.clone(),
+        about: "The add-on's own tools.".into(),
+        on: None,
+    }));
     if !tools.is_empty() {
-        parts.push(Told::new("tools", "Tools", tools.join("\n"), By::Chameleon));
+        let on = tools.iter().filter(|tool| tool.on != Some(false));
+        let text: Vec<_> = on.map(|tool| format!("{}: {}", tool.name, tool.about)).collect();
+        let part = Told::new("tools", "Tools", text.join("\n"), By::Chameleon);
+        parts.push(Told { tools, ..part });
     }
     Ok(parts)
 }
 
 /// Opens a chat. Everything that happens in it goes to `updates` until it closes.
 #[tauri::command]
-async fn open_chat(app: State<'_, App>, agent: String, updates: Channel<Update>) -> Result<()> {
-    let open = Open::Chat { agent: agent.clone() };
+async fn open_chat(app: State<'_, App>, who: Who, updates: Channel<Update>) -> Result<()> {
+    let open = match who.clone() {
+        Who::Agent { agent } => Open::Chat { agent },
+        Who::Work { project, session } => Open::Work { project, session },
+    };
     let mut connection = connect(&app.home, &open).await.map_err(words)?;
     let (sender, mut requests) = mpsc::unbounded_channel::<Do>();
     // Replacing an older one closes it.
-    app.chats.lock().unwrap().insert(agent, sender);
+    app.chats.lock().unwrap().insert(who, sender);
     tauri::async_runtime::spawn(async move {
         let reason = loop {
             tokio::select! {
@@ -431,8 +456,8 @@ async fn open_chat(app: State<'_, App>, agent: String, updates: Channel<Update>)
 }
 
 #[tauri::command]
-fn send(app: State<'_, App>, agent: &str, request: Do) -> Result<()> {
-    let sent = app.chats.lock().unwrap().get(agent).map(|chat| chat.send(request));
+fn send(app: State<'_, App>, who: Who, request: Do) -> Result<()> {
+    let sent = app.chats.lock().unwrap().get(&who).map(|chat| chat.send(request));
     match sent {
         Some(Ok(())) => Ok(()),
         _ => Err("that chat isn't connected".into()),
@@ -443,7 +468,7 @@ fn send(app: State<'_, App>, agent: &str, request: Do) -> Result<()> {
 async fn change(app: State<'_, App>, agent: String, setting: serde_json::Value) -> Result<()> {
     // Read here, because Tauri puts its own words in front of what's wrong.
     let setting: Setting = serde_json::from_value(setting).map_err(words)?;
-    app.home.open(&agent).and_then(|mut profile| profile.change(setting)).map_err(words)
+    app.home.open(&agent).and_then(|mut profile| profile.change_by_user(setting)).map_err(words)
 }
 
 /// Once, because asking the user's shell is slow.
@@ -697,7 +722,13 @@ async fn create(
 
 /// The newest transcript, for showing a chat that's already going.
 #[tauri::command]
-async fn history(app: State<'_, App>, agent: String) -> Result<Vec<serde_json::Value>> {
+async fn history(app: State<'_, App>, who: Who) -> Result<Vec<serde_json::Value>> {
+    let agent = match who {
+        Who::Agent { agent } => agent,
+        Who::Work { project, session } => {
+            return app.home.session_record(&project, &session).and_then(lines).map_err(words);
+        }
+    };
     let profile = app.home.open(&agent).map_err(words)?;
     let mut lines = newest(profile.folder.join("transcripts")).map_err(words)?;
     for line in &mut lines {
@@ -719,7 +750,11 @@ fn newest(folder: PathBuf) -> io::Result<Vec<serde_json::Value>> {
     else {
         return Ok(vec![]);
     };
-    let text = fs::read_to_string(folder.join(name))?;
+    lines(folder.join(name))
+}
+
+fn lines(record: PathBuf) -> io::Result<Vec<serde_json::Value>> {
+    let text = fs::read_to_string(record)?;
     // The last line can be half written.
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
@@ -789,6 +824,11 @@ fn main() {
             make_helper,
             remove_helper,
             delete,
+            projects::use_projects,
+            projects::add_project,
+            projects::start_session,
+            projects::change_session,
+            projects::drop_work,
             check_name,
             create,
             history,

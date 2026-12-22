@@ -104,6 +104,11 @@ impl Session {
         self.apply(step);
     }
 
+    pub fn answer(&mut self, id: &str, allow: bool) {
+        let step = self.protocol.answer(id, allow);
+        self.apply(step);
+    }
+
     /// Waits for the next event. After [`Event::Exited`], it only returns that again.
     /// Dropping the future early never loses a message.
     pub async fn next(&mut self) -> Event {

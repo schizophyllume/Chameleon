@@ -2,7 +2,7 @@ mod chat;
 mod service;
 mod setup;
 
-use chameleon_core::addons::{Added, Addon};
+use chameleon_core::addons::{Added, Addon, official};
 use chameleon_core::config::{Config, Words};
 use chameleon_core::profile::{Home, Setting};
 use chameleon_core::wake::Event;
@@ -108,7 +108,10 @@ async fn run() -> Result<()> {
         }
         ["addon", "try", folder] => {
             let home = Home::find()?;
-            let addon = Addon::load(std::path::absolute(setup::file_path(folder))?)?;
+            let addon = match official(folder) {
+                true => home.addon(folder)?,
+                false => Addon::load(std::path::absolute(setup::file_path(folder))?)?,
+            };
             println!("{}", addons::try_out(&Whose::nobody(&home), &addon).await);
             Ok(())
         }
@@ -123,7 +126,10 @@ async fn run() -> Result<()> {
             println!("{}", if service::installed(&Home::find()?) { "on" } else { "off" });
             Ok(())
         }
-        // The rest are for Chameleon itself.
+        // The rest are for Chameleon itself, and the add-ons that come with it.
+        ["addon", "run", "network"] => {
+            Ok(tokio::task::spawn_blocking(chameleon_network::run).await??)
+        }
         ["daemon"] => Ok(chameleon_daemon::run(Home::find()?).await?),
         ["daemon", home] => Ok(chameleon_daemon::run(Home::at(home)).await?),
         ["start", home] => ensure_running(&Home::at(home)).await.map(drop),

@@ -14,6 +14,7 @@ pub mod missed;
 pub mod oldchats;
 pub mod profile;
 pub mod programs;
+pub mod projects;
 pub mod secrets;
 pub mod skills;
 pub mod transcript;

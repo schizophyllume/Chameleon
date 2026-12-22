@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "app"]
+members = ["crates/*", "addons/*", "app"]
 # The app needs WebKitGTK on Linux, so it's only built when asked for: cargo build -p chameleon-app
-default-members = ["crates/*"]
+default-members = ["crates/*", "addons/*"]
 
 [workspace.package]
 version = "0.1.0"

@@ -5,7 +5,7 @@ use crate::check::Checked;
 use crate::container::Container;
 use crate::edits::Edits;
 use crate::review;
-use crate::wire::{AgentStatus, HeartbeatStatus, State, Update};
+use crate::wire::{AgentStatus, Do, HeartbeatStatus, State, Update};
 use crate::{now, shell};
 use chameleon_core::access::{Ask, Reach};
 use chameleon_core::files::invalid;
@@ -186,6 +186,30 @@ impl Agent {
             why: why.clone(),
         });
         (self.updates.subscribe(), waiting.collect())
+    }
+
+    pub fn hello(&self) -> io::Result<Update> {
+        let state = self.status().state;
+        Ok(Update::Hello {
+            name: self.profile()?.settings.name,
+            version: env!("CARGO_PKG_VERSION").into(),
+            chatting: state != State::Asleep,
+            replying: state == State::Replying,
+        })
+    }
+
+    pub fn take(&self, request: Do) {
+        match request {
+            Do::Say { id, text, files } => {
+                self.send(Command::Say(Turn { id: Some(id), text, files, why: Why::User }));
+            }
+            Do::Answer { ask, allow } => self.answer(ask, allow),
+            Do::Interrupt => self.stop(),
+            Do::Fresh => {
+                self.stop();
+                self.send(Command::Fresh);
+            }
+        }
     }
 
     /// Asks the user a yes or no question. No answer means no.
@@ -402,9 +426,11 @@ impl Life {
                 {
                     said.push_str("\n\n");
                 }
-                self.agent.update(Update::Tool { name });
+                self.agent.update(Update::Tool { name, on: String::new() });
             }
             Heard::Notice(text) => self.agent.update(Update::Note { text }),
+            // Only in projects.
+            Heard::Using { .. } | Heard::Ask { .. } | Heard::Unask(_) | Heard::Chat(_) => {}
             Heard::Usage(usage @ Usage { input, cached, output }) => {
                 if let Some(current) = &mut self.current {
                     current.usage = usage;

@@ -151,6 +151,7 @@ function slider(name, label, min, max, problem) {
 export function fontFields(problem) {
   const list = (name, label, usual) => {
     const select = box("select");
+    if (name === "code_font") select.style.fontFamily = "var(--code-font)";
     select.append(new Option(usual, ""), ...(theme[name] ? [new Option(theme[name], theme[name])] : []));
     select.value = theme[name];
     select.addEventListener("change", () => change({ [name]: select.value }, problem));

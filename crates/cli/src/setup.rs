@@ -126,6 +126,7 @@ pub fn run(home: &Home) -> Result<()> {
         cache: Cache::default(),
         addons: vec![],
         skills: vec![],
+        tools_off: vec![],
         missed: Default::default(),
         pronouns,
         asleep: false,

@@ -1,7 +1,9 @@
 //! Codex, run as the user's own unmodified `codex` program through its app server.
 
+use crate::work::{Freedom, Work, short};
 use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const INITIALIZE: u64 = 1;
 const READ_CONFIG: u64 = 2;
@@ -40,9 +42,28 @@ pub fn launch(agent: &Agent) -> Launch {
     }
 }
 
-/// A chat that Codex doesn't save, without Codex's own shell.
+/// For a project: everything Codex has, set up the way the user has it.
+pub fn work(work: &Work) -> Launch {
+    Launch {
+        program: "codex".into(),
+        args: vec!["app-server".into()],
+        cwd: work.folder.clone(),
+        ..Launch::default()
+    }
+}
+
+enum Kind {
+    /// A chat that Codex doesn't save, without Codex's own shell.
+    Agent(Agent),
+    Work(Work),
+}
+
 pub struct Codex {
-    agent: Agent,
+    kind: Kind,
+    /// What it asked, by the ID it's known by here. Codex's own can be a number.
+    asked: HashMap<String, Value>,
+    /// The changes it's making, by item, because its questions don't say.
+    changes: HashMap<String, String>,
     thread: String,
     turn: String,
     next_id: u64,
@@ -51,8 +72,18 @@ pub struct Codex {
 
 impl Codex {
     pub fn new(agent: Agent) -> Self {
+        Codex::of(Kind::Agent(agent))
+    }
+
+    pub fn working(work: Work) -> Self {
+        Codex::of(Kind::Work(work))
+    }
+
+    fn of(kind: Kind) -> Self {
         Codex {
-            agent,
+            kind,
+            asked: HashMap::new(),
+            changes: HashMap::new(),
             thread: String::new(),
             turn: String::new(),
             next_id: FIRST_TURN,
@@ -90,7 +121,13 @@ impl Protocol for Codex {
     fn receive(&mut self, message: &Value) -> Step {
         let params = &message["params"];
         match (message["method"].as_str(), message.get("id")) {
-            // Codex is asking us something, such as an approval. This chat never approves.
+            (Some(method), Some(id)) if self.can_ask(method) => {
+                let name = id.to_string();
+                self.asked.insert(name.clone(), id.clone());
+                let what = self.wants(method, params);
+                Step::event(Event::Ask { id: name, what })
+            }
+            // Something else, or an agent, which never needs to ask here.
             (Some(method), Some(id)) => Step {
                 send: vec![json!({"id": id, "error":
                     {"code": -32601, "message": "Chameleon doesn't support this yet"}})],
@@ -104,6 +141,14 @@ impl Protocol for Codex {
             (Some("item/agentMessage/delta"), None) => {
                 Step::event(Event::Text(text(&params["delta"])))
             }
+            (Some("serverRequest/resolved"), None) => {
+                let id = params["requestId"].to_string();
+                match self.asked.remove(&id) {
+                    Some(_) => Step::event(Event::Unask(id)),
+                    None => Step::default(),
+                }
+            }
+            (Some("item/started"), None) if self.folder().is_some() => self.using(&params["item"]),
             (Some("item/started"), None) => match params["item"]["type"].as_str() {
                 Some("mcpToolCall") => Step::event(Event::Tool(text(&params["item"]["tool"]))),
                 Some(kind @ ("commandExecution" | "fileChange" | "webSearch")) => {
@@ -134,14 +179,85 @@ impl Protocol for Codex {
             _ => Step::default(),
         }
     }
+
+    fn answer(&mut self, id: &str, allow: bool) -> Step {
+        let Some(id) = self.asked.remove(id) else { return Step::default() };
+        let decision = if allow { "accept" } else { "decline" };
+        Step::send(json!({"id": id, "result": {"decision": decision}}))
+    }
 }
 
 impl Codex {
+    /// The project it's in.
+    fn folder(&self) -> Option<&std::path::Path> {
+        match &self.kind {
+            Kind::Agent(_) => None,
+            Kind::Work(work) => Some(&work.folder),
+        }
+    }
+
+    fn can_ask(&self, method: &str) -> bool {
+        let known = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"];
+        self.folder().is_some() && known.contains(&method)
+    }
+
+    fn wants(&self, method: &str, params: &Value) -> String {
+        let why = params["reason"].as_str().map(|why| format!("\n\n{why}")).unwrap_or_default();
+        if method == "item/commandExecution/requestApproval" {
+            return format!("run a command\n{}{why}", plain(&text(&params["command"])));
+        }
+        let changes = self.changes.get(&text(&params["itemId"])).cloned().unwrap_or_default();
+        format!("change files\n{changes}{why}")
+    }
+
+    fn using(&mut self, item: &Value) -> Step {
+        let folder = self.folder().map(std::path::Path::to_owned).unwrap_or_default();
+        let (tool, on) = match item["type"].as_str() {
+            Some("commandExecution") => ("Bash", plain(&text(&item["command"]))),
+            Some("fileChange") => {
+                let changes = item["changes"].as_array().cloned().unwrap_or_default();
+                let path = |change: &Value| short(&text(&change["path"]), &folder);
+                let all =
+                    changes.iter().map(|one| format!("{}\n{}", path(one), text(&one["diff"])));
+                self.changes.insert(text(&item["id"]), all.collect::<Vec<_>>().join("\n\n"));
+                ("Edit", changes.iter().map(path).collect::<Vec<_>>().join(", "))
+            }
+            Some("webSearch") => ("WebSearch", text(&item["query"])),
+            Some("mcpToolCall") => return Step::event(Event::Tool(text(&item["tool"]))),
+            _ => return Step::default(),
+        };
+        let on = on.lines().next().unwrap_or_default().to_owned();
+        Step::event(Event::Using { tool: tool.into(), on })
+    }
+
+    fn start_work(work: &Work) -> Value {
+        let (sandbox, ask) = match work.freedom {
+            Freedom::Look => ("read-only", "on-request"),
+            Freedom::Edit | Freedom::Safe => ("workspace-write", "on-request"),
+            Freedom::All => ("danger-full-access", "never"),
+        };
+        let mut params = json!({"cwd": work.folder, "model": work.model, "sandbox": sandbox,
+            "approvalPolicy": ask});
+        let method = match &work.resume {
+            Some(chat) => {
+                params["threadId"] = chat.clone().into();
+                params["excludeTurns"] = true.into();
+                "thread/resume"
+            }
+            None => "thread/start",
+        };
+        json!({"id": START_THREAD, "method": method, "params": params})
+    }
+
     fn response(&mut self, id: Option<u64>, message: &Value) -> Step {
         if let Some(error) = message.get("error") {
             return Step::event(Event::Failed(text(&error["message"])));
         }
         match id {
+            Some(INITIALIZE) if let Kind::Work(work) = &self.kind => Step {
+                send: vec![json!({"method": "initialized"}), Self::start_work(work)],
+                events: vec![],
+            },
             Some(INITIALIZE) => Step {
                 send: vec![
                     json!({"method": "initialized"}),
@@ -150,13 +266,14 @@ impl Codex {
                 events: vec![],
             },
             Some(READ_CONFIG) => {
+                let Kind::Agent(agent) = &self.kind else { return Step::default() };
                 // The user's own MCP servers would start too, so turn each one off.
                 let theirs = message["result"]["config"]["mcp_servers"].as_object();
                 let mut servers = json!({});
                 for name in theirs.into_iter().flat_map(|servers| servers.keys()) {
                     servers[name] = json!({"enabled": false});
                 }
-                if let Some(tools) = &self.agent.tools {
+                if let Some(tools) = &agent.tools {
                     let mut server = tools.config();
                     server["enabled"] = true.into();
                     server["required"] = true.into();
@@ -172,20 +289,30 @@ impl Codex {
                     config[format!("features.{feature}")] = false.into();
                 }
                 Step::send(json!({"id": START_THREAD, "method": "thread/start", "params": {
-                    "cwd": self.agent.cwd, "model": self.agent.model, "ephemeral": true,
+                    "cwd": agent.cwd, "model": agent.model, "ephemeral": true,
                     "sandbox": "read-only", "approvalPolicy": "never", "config": config,
                     // Instead of Codex's own, which say they're Codex and only for coding.
-                    "baseInstructions": self.agent.instructions}}))
+                    "baseInstructions": agent.instructions}}))
             }
             Some(START_THREAD) => {
                 self.thread = text(&message["result"]["thread"]["id"]);
                 let model = message["result"]["model"].as_str();
                 let model = model.map(|model| Event::Model(model.into()));
-                Step { send: vec![], events: model.into_iter().chain([Event::Ready]).collect() }
+                let chat = self.folder().map(|_| Event::Chat(self.thread.clone()));
+                let events = model.into_iter().chain(chat).chain([Event::Ready]);
+                Step { send: vec![], events: events.collect() }
             }
             _ => Step::default(),
         }
     }
+}
+
+/// Codex shows its commands as something like `/usr/bin/bash -lc 'ls -l'`.
+fn plain(command: &str) -> String {
+    let inner = command.split_once(" -lc ").map(|(_, inner)| inner.trim());
+    let Some(inner) = inner else { return command.into() };
+    let quoted = ['\'', '"'].iter().find_map(|q| inner.strip_prefix(*q)?.strip_suffix(*q));
+    quoted.unwrap_or(inner).replace("'\\''", "'")
 }
 
 /// Codex sometimes passes on the whole JSON error from OpenAI.
@@ -248,6 +375,40 @@ mod tests {
         codex.prompt(&"next".into());
         let one = Usage { input: 10, cached: 4, output: 1 };
         assert_eq!(codex.receive(&update).events, [Event::Usage(one)]);
+    }
+
+    #[test]
+    fn works_in_a_folder_and_asks() {
+        let work = |resume: Option<&str>| Work {
+            folder: "/pond".into(),
+            model: None,
+            freedom: Freedom::Edit,
+            resume: resume.map(String::from),
+        };
+        let start = &Codex::working(work(None)).receive(&json!({"id": 1, "result": {}})).send[1];
+        assert_eq!(start["method"], "thread/start");
+        assert_eq!(start["params"]["sandbox"], "workspace-write");
+        let mut codex = Codex::working(work(Some("t9")));
+        let resume = &codex.receive(&json!({"id": 1, "result": {}})).send[1];
+        assert_eq!(
+            (&resume["method"], &resume["params"]["threadId"]),
+            (&json!("thread/resume"), &json!("t9"))
+        );
+
+        let item = json!({"type": "fileChange", "id": "i1", "changes":
+            [{"path": "/pond/a.md", "diff": "+moss", "kind": {"type": "add"}}]});
+        let step = codex.receive(&json!({"method": "item/started", "params": {"item": item}}));
+        assert_eq!(step.events, [Event::Using { tool: "Edit".into(), on: "a.md".into() }]);
+        let ask = json!({"id": 0, "method": "item/fileChange/requestApproval", "params":
+            {"itemId": "i1"}});
+        let what = "change files\na.md\n+moss".into();
+        assert_eq!(codex.receive(&ask).events, [Event::Ask { id: "0".into(), what }]);
+        assert_eq!(
+            codex.answer("0", false).send[0],
+            json!({"id": 0, "result": {"decision": "decline"}})
+        );
+        assert_eq!(plain("/usr/bin/bash -lc 'ls -l'"), "ls -l");
+        assert_eq!(plain("ls"), "ls");
     }
 
     #[test]

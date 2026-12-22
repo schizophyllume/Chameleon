@@ -33,12 +33,21 @@ The window is built separately, because it needs [Tauri's system packages](https
 cargo build -p chameleon -p chameleon-app
 ./target/debug/chameleon-app
 ```
-A wizard makes your first agent with you. After that:
-- **The side panel** shows an agent's settings and lifetime tokens. Click a setting to change it. "What they're told" is everything they read at the start of a chat and where each part comes from. You can edit Chameleon's parts, copy the whole thing, and add the time to every message.
+A wizard makes your first agent with you. To see it again, start from an empty folder, which leaves your agents alone: `CHAMELEON_HOME=~/chameleon-new ./target/debug/chameleon-app`. After the wizard:
+- **The side panel** shows an agent's settings and lifetime tokens. Click a setting to change it. "What they're told" is everything they read at the start of a chat and where each part comes from. You can edit Chameleon's parts, turn any of their tools off, copy the whole thing, and add the time to every message.
+- **Drag the edges** beside the chat to resize the list and the side panel. Double-click one to reset it.
 - **Programs** are switches for things you run beside Chameleon, such as a game or a bot. There are none until you add one in Settings. The dot shows whether it's really running, and closing Chameleon leaves them on.
-- **Settings** has the look, your name and pronouns, your programs, starting at login, and your own word for "agent".
+- **Projects** *(off until you turn it on, in the wizard or Settings)* is a tab where Claude Code or Codex works in one of your folders, a session at a time. See [Projects](#projects).
+- **Settings** has the look, your name and pronouns, projects, your programs, starting at login, and your own word for "agent".
 
 The page is plain HTML, CSS and JavaScript in [app/ui](app/ui), with nothing to compile it with, so it's easy to change. The wizard's questions are a list in [wizard.js](app/ui/wizard.js), and the settings menu's sections are a list in [settings.js](app/ui/settings.js).
+
+## Projects
+These sessions aren't your agents: they have no memory, heartbeat or personality from Chameleon. Each is the Claude Code or Codex you installed, with its own tools and your settings for it, such as `CLAUDE.md` or `AGENTS.md`.
+
+You choose what a session can do without asking. Claude Code or Codex enforces that, not Chameleon, and containers aren't used here.
+
+Deleting a session or taking a project away never touches the folder. The app that ran it keeps its own copy of the chat.
 
 ## Running in the background
 ```
@@ -78,7 +87,7 @@ skills/         skills only they have
 missed/         what happened without waking them
 usage.json      how many tokens they've used in total
 ```
-Next to `profiles/`, `addons/` and `skills/` are shared by everyone, `theme.toml` is how the window looks, `config.toml` is about you, and `programs.toml` lists your programs:
+Next to `profiles/`, `projects/` has your projects and what was said in them, `addons/` and `skills/` are shared by everyone, `theme.toml` is how the window looks, `config.toml` is about you, and `programs.toml` lists your programs:
 ```toml
 [[program]]
 name = "Radio"
@@ -123,17 +132,20 @@ An add-on is a folder that can give an agent tools, something to be told at the 
 
 **Add-ons aren't held in by the container.** They run as you, so the window shows every command they'd run before you turn one on.
 
+**Network** comes with Chameleon, off until you turn it on. It finds and controls lights, plugs and other devices on your local network, and refuses any address outside it. What it knows about each brand is in [a skill](addons/network/skills/devices/SKILL.md), so adding one takes words, not code.
+
 Any script can wake an agent too, once "Wakes for" has a rule for it. Rules can wait for a burst to end or have quiet hours, and agents can suggest their own:
 ```
 chameleon wake fern door.rang "Someone's at the door"
 ```
 
-A **helper** is an agent made for one job: building a memory or an add-on you describe, or bringing old notes, chats and keepsakes in from another app. They ask you before every change. When they're done, you can remove them, and what they made stays.
+A **helper** is an agent made for one job: building a memory or an add-on you describe, or importing an agent from another app: their personality, notes, chats and keepsakes. They ask you before every change. When they're done, you can remove them, and what they made stays.
 
 ## Adding to it
 [DESIGN.md](DESIGN.md) explains the parts and why they're split that way. The files to change for:
 - **A tool:** list it and handle it in [daemon/src/tools.rs](crates/daemon/src/tools.rs). Tools that ask the user first go in the first `match` in `call`.
 - **An add-on or skill:** no need to change Chameleon. See [docs/addons.md](docs/addons.md).
+- **An add-on that comes with Chameleon:** its own folder in [addons](addons), then `OFFICIAL` in [core/src/addons.rs](crates/core/src/addons.rs) and `addon run` in [cli/src/main.rs](crates/cli/src/main.rs).
 - **What an agent is told:** [core/src/instructions.rs](crates/core/src/instructions.rs), and [core/src/added.rs](crates/core/src/added.rs) for what the engines add.
 - **What a helper, background review or the check for risky commands is told:** [helpers/](helpers).
 - **Something to install:** [daemon/src/install.rs](crates/daemon/src/install.rs).

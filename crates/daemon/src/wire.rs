@@ -15,6 +15,13 @@ use std::path::PathBuf;
 pub enum Open {
     /// Then the client sends [`Do`] and gets [`Update`].
     Chat { agent: String },
+    /// A session in a project. The same as [`Open::Chat`].
+    Work { project: String, session: String },
+    /// Stops a project's session, or all of them, and deletes what was said there. Without a
+    /// `session` the project goes too, but never the user's folder. Gets one `Result<(), String>`.
+    DropWork { project: String, session: Option<String> },
+    /// Stops every project's sessions, once projects are off. Gets one `Result<(), String>`.
+    RestWork,
     /// Then it's MCP. An engine's way to the agent's tools.
     Tools {
         agent: String,
@@ -87,6 +94,9 @@ pub enum Update {
     },
     Tool {
         name: String,
+        /// What it's being used on, in a project.
+        #[serde(default)]
+        on: String,
     },
     Note {
         text: String,
@@ -150,6 +160,22 @@ pub struct Service {
 pub struct Status {
     pub version: String,
     pub agents: Vec<AgentStatus>,
+    /// The sessions someone has opened since Chameleon started.
+    #[serde(default)]
+    pub work: Vec<WorkStatus>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkStatus {
+    pub project: String,
+    pub session: String,
+    pub state: State,
+    pub asks: usize,
+    pub problem: Option<String>,
+    /// The exact model, once the engine has said.
+    pub model: Option<String>,
+    pub tokens: Tokens,
 }
 
 /// Anything an older daemon doesn't send gets its default.

@@ -1,16 +1,18 @@
 //! The daemon: finds agents, starts them, and lets clients in.
 
-use crate::agent::{Agent, Command, Turn, Why};
+use crate::agent::{Agent, Command};
 use crate::programs::Programs;
 use crate::socket::{Connection, Listener};
 use crate::wire::{Do, Open, State, Status, Update};
+use crate::work::Worker;
 use crate::{container, models, tools};
+use chameleon_core::config::Config;
 use chameleon_core::profile::{Home, Profile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, io};
-use tokio::sync::{Notify, broadcast::error::RecvError};
+use tokio::sync::{Notify, broadcast, broadcast::error::RecvError};
 
 const LOOK_FOR_AGENTS: Duration = Duration::from_secs(5);
 
@@ -20,6 +22,8 @@ struct Daemon {
     agents: Mutex<BTreeMap<String, Arc<Agent>>>,
     /// Being deleted, so they don't start again.
     leaving: Mutex<BTreeSet<String>>,
+    /// Sessions in projects, by project and session.
+    work: Mutex<BTreeMap<(String, String), Arc<Worker>>>,
     programs: Programs,
     stop: Notify,
 }
@@ -37,6 +41,7 @@ pub async fn run(home: Home) -> io::Result<()> {
         home,
         agents: Mutex::default(),
         leaving: Mutex::default(),
+        work: Mutex::default(),
         stop: Notify::new(),
     });
     eprintln!("Chameleon is running, with its agents in {}", daemon.home.path().display());
@@ -76,9 +81,14 @@ pub async fn run(home: Home) -> io::Result<()> {
         agent.stop();
         agent.send(Command::Shutdown);
     }
+    let work = std::mem::take(&mut *daemon.work.lock().unwrap());
+    work.values().for_each(|worker| worker.shut_down());
     let all = async {
         for agent in agents.values() {
             agent.finished().await;
+        }
+        for worker in work.values() {
+            worker.finished().await;
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(8), all).await;
@@ -173,6 +183,38 @@ impl Daemon {
         self.home.delete(profile)
     }
 
+    fn worker(&self, project: String, session: String) -> io::Result<Arc<Worker>> {
+        if !Config::load(&self.home)?.projects {
+            return Err(io::Error::other("projects are off"));
+        }
+        let mut work = self.work.lock().unwrap();
+        if let Some(worker) = work.get(&(project.clone(), session.clone())) {
+            return Ok(worker.clone());
+        }
+        let worker = Worker::start(self.home.clone(), project.clone(), session.clone())?;
+        work.insert((project, session), worker.clone());
+        Ok(worker)
+    }
+
+    async fn drop_work(&self, project: &str, session: Option<&str>) -> io::Result<()> {
+        let mut going = vec![];
+        self.work.lock().unwrap().retain(|(theirs, id), worker| {
+            let stays = theirs != project || session.is_some_and(|session| session != id);
+            if !stays {
+                worker.shut_down();
+                going.push(worker.clone());
+            }
+            stays
+        });
+        for worker in going {
+            let _ = tokio::time::timeout(Duration::from_secs(8), worker.finished()).await;
+        }
+        match session {
+            Some(session) => self.home.remove_session(project, session),
+            None => self.home.remove_project(project),
+        }
+    }
+
     async fn serve(&self, mut connection: Connection) -> io::Result<()> {
         let open = match connection.next().await {
             Ok(Some(open)) => open,
@@ -184,9 +226,30 @@ impl Daemon {
         };
         match open {
             Open::Chat { agent } => match self.agent(&agent) {
-                Ok(agent) => chat(&agent, connection).await,
+                Ok(agent) => {
+                    let ((updates, waiting), hello) = (agent.follow(), agent.hello()?);
+                    let take = |request| agent.take(request);
+                    chat(hello, waiting, updates, agent.finished(), take, connection).await
+                }
                 Err(error) => connection.send(&Update::Error { text: error.to_string() }).await,
             },
+            Open::Work { project, session } => match self.worker(project, session) {
+                Ok(worker) => {
+                    let ((updates, waiting), hello) = (worker.follow(), worker.hello()?);
+                    let take = |request| worker.take(request);
+                    chat(hello, waiting, updates, worker.finished(), take, connection).await
+                }
+                Err(error) => connection.send(&Update::Error { text: error.to_string() }).await,
+            },
+            Open::RestWork => {
+                let work = std::mem::take(&mut *self.work.lock().unwrap());
+                work.values().for_each(|worker| worker.shut_down());
+                connection.send(&Ok::<(), String>(())).await
+            }
+            Open::DropWork { project, session } => {
+                let dropped = self.drop_work(&project, session.as_deref()).await;
+                connection.send(&dropped.map_err(|error| error.to_string())).await
+            }
             Open::Tools { agent, review } => {
                 tools::serve(self.agent(&agent)?, review, connection.reader, connection.writer)
                     .await
@@ -200,7 +263,8 @@ impl Daemon {
                 let agents: Vec<_> =
                     self.agents.lock().unwrap().values().map(|agent| agent.status()).collect();
                 let version = env!("CARGO_PKG_VERSION").into();
-                connection.send(&Status { version, agents }).await
+                let work = self.work.lock().unwrap().values().map(|one| one.status()).collect();
+                connection.send(&Status { version, agents, work }).await
             }
             Open::Programs => {
                 let found = self.programs.status().await;
@@ -226,36 +290,26 @@ impl Daemon {
     }
 }
 
-async fn chat(agent: &Agent, mut connection: Connection) -> io::Result<()> {
-    let (mut updates, waiting) = agent.follow();
-    let state = agent.status().state;
-    let hello = Update::Hello {
-        name: agent.profile()?.settings.name,
-        version: env!("CARGO_PKG_VERSION").into(),
-        chatting: state != State::Asleep,
-        replying: state == State::Replying,
-    };
+/// Passes everything between one client and whoever it's talking to.
+async fn chat(
+    hello: Update,
+    waiting: Vec<Update>,
+    mut updates: broadcast::Receiver<Update>,
+    finished: impl Future<Output = ()>,
+    take: impl Fn(Do),
+    mut connection: Connection,
+) -> io::Result<()> {
     connection.send(&hello).await?;
     for ask in waiting {
         connection.send(&ask).await?;
     }
-    let finished = agent.finished();
     tokio::pin!(finished);
     loop {
         tokio::select! {
             () = &mut finished => return connection.send(&Update::Ended).await,
             request = connection.next() => match request? {
                 None => return Ok(()),
-                Some(Do::Say { id, text, files }) => {
-                    let turn = Turn { id: Some(id), text, files, why: Why::User };
-                    agent.send(Command::Say(turn));
-                }
-                Some(Do::Answer { ask, allow }) => agent.answer(ask, allow),
-                Some(Do::Interrupt) => agent.stop(),
-                Some(Do::Fresh) => {
-                    agent.stop();
-                    agent.send(Command::Fresh);
-                }
+                Some(request) => take(request),
             },
             update = updates.recv() => match update {
                 Ok(update) => connection.send(&update).await?,

@@ -1,0 +1,3 @@
+name = "Network"
+about = "Lights, plugs, speakers, printers and anything else on the local network. Nothing outside it."
+tools = "chameleon addon run network"

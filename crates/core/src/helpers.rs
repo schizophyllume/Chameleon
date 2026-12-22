@@ -17,7 +17,7 @@ const GUIDE: &str = include_str!("../../../docs/addons.md");
 pub enum Job {
     /// Builds a memory for someone, as an add-on.
     Memory,
-    /// Brings notes, chats and keepsakes in from another app.
+    /// Brings an agent in from another app: their personality, notes, chats and keepsakes.
     Import,
     /// Makes an add-on or a skill.
     Addon,
@@ -100,6 +100,7 @@ impl Home {
             cache: Cache::default(),
             addons: vec![],
             skills: vec![],
+            tools_off: vec![],
             missed: Missed::Drop,
             pronouns: None,
             asleep: false,
@@ -186,7 +187,15 @@ fn places(theirs: &Profile) -> String {
         }
         false => "- Keepsakes can't come along: {agent} has them off.",
     };
-    [notes, &chats, keepsakes].join("\n")
+    let mut soul = String::from(
+        "- **Personality** is who they are, such as a `SOUL.md`, a persona or custom \
+         instructions. `bring_in_personality` saves it. Leave out what's only about the old app, \
+         such as its tools and commands, and say what you left out.",
+    );
+    if theirs.soul().is_ok_and(|soul| !soul.trim().is_empty()) {
+        soul.push_str(" {agent} has one already, and this replaces it, so ask {user} first.");
+    }
+    [&soul, notes, &chats, keepsakes].join("\n")
 }
 
 #[cfg(test)]
@@ -221,7 +230,7 @@ mod tests {
 
         let builder = home.make_helper(Job::Memory, "moth", None).unwrap();
         assert!(builder.soul().unwrap().contains("addon.toml"));
-        assert!(home.addons().unwrap().is_empty(), "an empty folder isn't an add-on yet");
+        assert!(home.addon("moth-memory").is_err(), "an empty folder isn't an add-on yet");
         assert!(home.remove_helper("moth").is_err(), "never a real agent");
         home.remove_helper(&builder.id()).unwrap();
         assert!(home.open(&builder.id()).is_err());

@@ -3,8 +3,8 @@
 import { icon } from "./icons.js";
 import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
 import { refer, referAll, say, speakOf } from "./say.js";
-import { BRING, bringFields, canBring, extraFields, fileName, wakeFields } from "./extras.js";
-import { youFields } from "./settings.js";
+import { BRING, bringFields, extraFields, fileName, wakeFields, WISH } from "./extras.js";
+import { projectsToggle, youFields } from "./settings.js";
 import { setUp, updateOffer } from "./setup.js";
 import { cornerCards, fontFields, themeCards } from "./theme.js";
 import { isReviewed, reviewToggle, sayPrivate, toldFields } from "./told.js";
@@ -81,9 +81,12 @@ const QUESTIONS = {
   you: {
     title: () => "Who are you?",
     when: (answers) => answers.first,
-    check: (answers) => invoke("save_you", { you: answers.you }),
+    async check(answers) {
+      await invoke("save_you", { you: answers.you });
+      await invoke("use_projects", { on: answers.projects });
+    },
     draw(answers, wizard) {
-      return youFields(answers.you, (you) => wizard.set({ you }));
+      return [...youFields(answers.you, (you) => wizard.set({ you })), projectsToggle(answers.projects, (projects) => wizard.set({ projects }))];
     },
   },
   memory: {
@@ -112,7 +115,7 @@ const QUESTIONS = {
         record.querySelectorAll("input")[at]?.focus();
       };
       drawRecord();
-      const wish = box("textarea", { rows: 4, value: answers.memoryWish, placeholder: "What do you want? A link to a project works too." });
+      const wish = box("textarea", { rows: 4, value: answers.memoryWish, placeholder: WISH });
       wish.setAttribute("aria-label", "What do you want?");
       wish.addEventListener("input", () => wizard.set({ memoryWish: wish.value }));
       wish.hidden = answers.memory !== "custom";
@@ -231,7 +234,7 @@ const QUESTIONS = {
   access: {
     icon: "ask",
     title: () => "What can they touch?",
-    review: (answers) => ["Can touch", ...sayAccess(answers.access)],
+    review: (answers) => ["Can touch", ...sayAccess({ ...answers.access, shell: answers.access.shell && !answers.tools_off.includes("run_command") })],
     async check(answers) {
       const { reach, shell } = answers.access;
       answers.contained = reach === "container" && shell;
@@ -239,7 +242,7 @@ const QUESTIONS = {
       answers.needs.container = await invoke("need", { part: "container" });
       noteNeed(answers, "container");
     },
-    draw: (answers, wizard) => [accessFields(answers.access, (access) => wizard.set({ access: { ...access } }), wizard.problem,
+    draw: (answers, wizard) => settle(answers) && [accessFields(answers.access, (access) => wizard.set({ access: { ...access } }), wizard.problem,
       { kind: answers.engine, privateRecord: answers.transcripts && answers.private_transcripts })],
   },
   containerSetUp: {
@@ -255,10 +258,11 @@ const QUESTIONS = {
     review: (answers) => ["Name", answers.name_later ? refer("Up to them") : answers.name.trim(), [
       answers.pronouns_later ? refer("Pronouns up to them") : answers.pronouns,
       answers.soul.trim().split("\n")[0] || "No personality yet",
-      answers.source && canBring(answers) && `${refer("A helper brings their memories from")} ${fileName(answers.source)}`,
+      answers.source && `${refer("A helper imports them from")} ${fileName(answers.source)}`,
     ].filter(Boolean).join(" · ")],
     check: (answers) => answers.name_later || invoke("check_name", { name: answers.name }),
     draw(answers, wizard) {
+      settle(answers);
       const picture = make("div", "pictures");
       const drawPicture = () => picture.replaceChildren(
         button("quiet-button", async () => {
@@ -291,8 +295,8 @@ const QUESTIONS = {
       const drawAbout = () => about.replaceChildren(
         field(refer("What are they like?"), words),
         make("div", "pictures", load, make("small", "", "Such as a SOUL.md or persona file")),
-        toggle(refer("Let them edit this"), refer("Their pronouns too. You see each change."), answers.can_edit_self, (on) => wizard.set({ can_edit_self: on })),
-        ...(canBring(answers) ? [bringFields(answers.source, (source) => wizard.set({ source }), wizard.problem)] : []));
+        toggle(refer("Let them edit this"), "", answers.can_edit_self, (on) => wizard.set({ can_edit_self: on })),
+        bringFields(say("Import an existing agent"), answers.source, (source) => wizard.set({ source }), wizard.problem));
       drawAbout();
       return [
         ...pickOrType({
@@ -316,11 +320,11 @@ const QUESTIONS = {
       return ["Add-ons and skills", on || helper || NOTHING.extras, on && helper];
     },
     draw(answers, wizard) {
-      const wish = box("textarea", { rows: 4, value: answers.addonWish, placeholder: "What do you want? A link to a project works too." });
+      const wish = box("textarea", { rows: 4, value: answers.addonWish, placeholder: WISH });
       wish.setAttribute("aria-label", "What do you want?");
       wish.addEventListener("input", () => wizard.set({ addonWish: wish.value }));
       wish.hidden = !answers.addonWish;
-      const make_one = toggle("Make one with a helper", "", !wish.hidden, (on) => {
+      const make_one = toggle("Make one with a helper", "Say what you want. A helper builds it, tests it with you, and asks before each change.", !wish.hidden, (on) => {
         wish.hidden = !on;
         if (on) wish.focus();
         else wizard.set({ addonWish: (wish.value = "") });
@@ -333,7 +337,7 @@ const QUESTIONS = {
     title: () => "Set up heartbeats?",
     about: () => "Wakes them on a timer, for time of their own.",
     review: ({ heartbeat }) => ["Heartbeat", heartbeat ? `Every ${sayTime(heartbeat.every)}` : NOTHING.heartbeat],
-    draw: (answers, wizard) => [heartbeatFields(answers.heartbeat, (heartbeat) => wizard.set({ heartbeat }))],
+    draw: (answers, wizard) => settle(answers) && [heartbeatFields(answers.heartbeat, (heartbeat) => wizard.set({ heartbeat }))],
   },
   wake: {
     icon: "bell",
@@ -346,7 +350,7 @@ const QUESTIONS = {
     icon: "look2",
     title: () => "What they're told",
     about: () => "At the start of every chat, in this order.",
-    review: ({ prompt }) => ["What they're told", Object.keys(prompt).length ? "With your changes" : "The usual"],
+    review: ({ prompt, tools_off }) => ["What they're told", Object.keys(prompt).length ? "With your changes" : "The usual", tools_off.length ? `${tools_off.length} ${tools_off.length === 1 ? "tool" : "tools"} off` : ""],
     draw: (answers, wizard) => [toldFields({
       load: () => invoke("would_be_told", { settings: settingsOf(answers), soul: answers.soul, prompt: answers.prompt }),
       change(id, text) {
@@ -358,6 +362,13 @@ const QUESTIONS = {
       problem: wizard.problem,
       live: true,
       time: { on: answers.tell_time, changed: (tell_time) => wizard.set({ tell_time }) },
+      tools: {
+        off: answers.tools_off, kind: answers.engine,
+        changed(tools_off) {
+          wizard.set({ tools_off });
+          return true;
+        },
+      },
     })],
   },
   review: {
@@ -388,9 +399,23 @@ async function makeAll(answers) {
   const helpers = [];
   const help = async (job, say, source = null) => helpers.push({ id: await invoke("make_helper", { job, agent, source }), say });
   if (answers.memory === "custom") await help("memory", answers.memoryWish.trim());
-  if (answers.source && canBring(answers)) await help("import", BRING, answers.source);
+  if (answers.source) await help("import", BRING, answers.source);
   if (answers.addonWish.trim()) await help("addon", answers.addonWish.trim());
   return { agent, helpers };
+}
+
+/** Tools turned off on a later page that have a switch of their own on an earlier one: turns off that instead. */
+function settle(answers) {
+  const { access, heartbeat, tools_off } = answers;
+  const off = (tool) => tools_off.includes(tool);
+  if (off("run_command")) answers.access = { ...access, shell: false };
+  if (off("edit_personality")) answers.can_edit_self = false;
+  if (heartbeat) {
+    answers.heartbeat = { ...heartbeat, can_choose_next: heartbeat.can_choose_next && !off("set_next_heartbeat"), can_rewrite: heartbeat.can_rewrite && !off("rewrite_heartbeat") };
+  }
+  const switches = ["run_command", "edit_personality", "set_next_heartbeat", "rewrite_heartbeat"];
+  answers.tools_off = tools_off.filter((tool) => !switches.includes(tool));
+  return true;
 }
 
 /** As they go in their profile. */
@@ -411,6 +436,7 @@ const settingsOf = (answers) => ({
   heartbeat: answers.heartbeat,
   addons: answers.addons,
   skills: answers.skills,
+  tools_off: answers.tools_off,
   wake: answers.wake,
   missed: answers.missed,
 });
@@ -432,8 +458,8 @@ export function openWizard({ first, made, cancel }) {
   answers ??= {
     memory: "archive", transcripts: true, private_transcripts: false, background_review: false, can_edit_self: true, keepsakes: true, engine: undefined, provider: "openrouter", url: SERVERS[0].id, key: "",
     model: undefined, modelName: undefined, needs: {}, settingUp: [], contained: false, access: { reach: "container", folders: [], shell: true, ask: "never" },
-    you: { name: null, pronouns: null }, name: "", name_later: false, pronouns: null, pronouns_later: false, tell_time: false, picture: null, preview: null, soul: "", heartbeat: null,
-    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, skills: [], wake: [], missed: "keep", prompt: {},
+    you: { name: null, pronouns: null }, projects: false, name: "", name_later: false, pronouns: null, pronouns_later: false, tell_time: false, picture: null, preview: null, soul: "", heartbeat: null,
+    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, skills: [], tools_off: [], wake: [], missed: "keep", prompt: {},
   };
   answers.first = first;
   if (!asked(answers).includes(now)) now = asked(answers)[0];

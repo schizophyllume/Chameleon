@@ -1,0 +1,10 @@
+[package]
+name = "chameleon-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+if-addrs = "0.13"
+serde_json = "1"
+ureq = "3"

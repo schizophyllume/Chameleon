@@ -25,7 +25,7 @@ Status: build steps 1 to 3 work, and most of 4 and 5; see the [README](README.md
 | secrets | community directory (maybe, later) |
 | optional transcripts + keepsakes | |
 | heartbeat + waking on events | event sources, such as Discord, X or email |
-| GUI + themes | |
+| GUI + themes | projects: Claude Code or Codex in a folder (built in, off by default) |
 
 ## Connecting to models
 Chameleon is Rust. It runs one engine process per agent. There are two kinds of engine:
@@ -58,7 +58,7 @@ Chameleon is Rust. It runs one engine process per agent. There are two kinds of 
 
 **What Codex adds.** By default it tells agents they're Codex, a coding agent, in about 22,000 letters, and lets them start sub-agents. Chameleon puts the agent's own instructions in place of that and turns sub-agents off. What's left is a short note about the computer. Seen in what version 0.162.1 sends, 21 Dec 2026.
 
-**What they're told** is a page at the end of the wizard and a row in the side panel. It lists every part in the order the agent reads it, and says whose words it is. The user can edit Chameleon's parts; `{date}` and `{time}` get filled in. What the engine adds is shown too, copied from its real requests into [added.rs](crates/core/src/added.rs), so check that file when an engine updates. Antigravity's part can't be seen.
+**What they're told** is a page at the end of the wizard and a row in the side panel. It lists every part in the order the agent reads it, and says whose words it is. The user can edit Chameleon's parts; `{date}` and `{time}` get filled in. Each of Chameleon's tools can be turned off there. A tool that's off is refused right away, even in a chat that's going, and later chats don't mention it. What the engine adds is shown too, copied from its real requests into [added.rs](crates/core/src/added.rs), so check that file when an engine updates. Antigravity's part can't be seen.
 
 **Leaving the email out, by hand.** The email comes from the account details Claude Code saves at sign-in. A test with a made-up token had no email when Claude Code used its own empty folder (`CLAUDE_CONFIG_DIR`) and a token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`). Not yet tried with a real one. Users can set both themselves before `chameleon start`; the login service doesn't pass them on. Chameleon must not ask for, store or pass around that token itself, because Anthropic doesn't let other apps hold plan logins.
 
@@ -122,12 +122,15 @@ Both are supported from the first release. Automatic builds that test both are *
 ## Profiles
 ```
 ~/chameleon/
-  config.toml        the user's name, pronouns and own word for "agent"
+  config.toml        the user's name, pronouns and own word for "agent", and whether projects are on
   theme.toml         how the window looks
   programs.toml      programs to turn on and off
   addons/  skills/   shared by every agent, once turned on for them
   engines/           pi, if Chameleon installed it
   panels/            planned
+  projects/<project>/
+    project.toml     its folder, and what the next session starts with
+    <session>/       session.toml, chat.jsonl and usage.json
   profiles/<agent>/
     profile.toml     engine, model, permissions, add-ons, what wakes them
     SOUL.md          who they are
@@ -157,12 +160,12 @@ A place for things the agent wants to hold on to: pictures, moments, letters.
 
 ### Setup steps
 In the window it's a wizard with one question per page. The choices that shape an agent most come first.
-1. First time only: the look, what they're agreeing to (`TERMS` in [config.rs](crates/core/src/config.rs)), then the user's name and pronouns
+1. First time only: the look, what they're agreeing to (`TERMS` in [config.rs](crates/core/src/config.rs)), then the user's name and pronouns, and whether to show the Projects tab
 2. Memory: notes and an archive, just notes, none, or custom, which a helper builds. Under it: the full record, whether the agent can see it, background review, and keepsakes.
 3. What they run on, and the address or key if it needs one
 4. Which model, from the engine's own list. Typing a name is only for models that aren't listed.
 5. What they can touch: a container, everything, or trust; commands; ask first never, for risky ones, or always
-6. Who they are: name, pronouns, picture and personality (written, from a file, or blank), and whether they can edit it and their pronouns (on by default). The name and pronouns can be left for them to choose; their folder keeps the name it started with (`new-agent`). A helper can bring old notes, chats and keepsakes from another app, from a folder or a zip.
+6. Who they are: name, pronouns, picture and personality (written, from a file, or blank), and whether they can edit it and their pronouns (on by default). The name and pronouns can be left for them to choose; their folder keeps the name it started with (`new-agent`). Or import an existing agent: a helper brings their personality, notes, chats and keepsakes in from another app's folder or a zip.
 7. Add-ons and skills
 8. Heartbeat
 9. What else can wake them
@@ -190,6 +193,9 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 - They run as the user, outside any container. The user sees every command before turning one on.
 - Each part is a separate program, so one crashing can't take down an agent.
 - *Planned:* panels, themes, settings and secrets.
+- Official ones are built into `chameleon` and run as `chameleon addon run ID`, so there's nothing else to install. A folder with the same ID in `addons/` takes the place of one.
+
+**Network** has general tools (find, web request, raw message, wake a computer) and a skill for each brand's details. Every address is checked in the program itself: private ones only, not this computer, no redirects and no proxy. It doesn't check certificates, because devices sign their own.
 
 **Helpers** are ordinary agents with one job and their own instructions in [helpers/](helpers): build a memory, make an add-on, or import from another app. Pointed at another open-source project, they check its licence first. They always ask before each change and before turning something on.
 
@@ -199,6 +205,7 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 - **Pronouns:** "they" for every agent, unless the user picks others. Sentences in the window are written with "they", and `refer` in [say.js](app/ui/say.js) changes them.
 - **Panels** *(planned)*: config files. A button can run a command, send a prompt or open a skill.
 - **Programs:** switches beside the agents for programs the user adds, such as a game client an agent plays through. Each is a systemd service or a command. The state shown is always looked up, never assumed from the last click. They belong to the user, so they keep running when Chameleon stops. Agents can't switch them yet.
+- **Projects:** a tab for coding sessions that aren't agents. They get none of Chameleon's instructions, tools or memory, because the engines already have their own. Chameleon passes on the engine's questions and the user's answers. A quiet session stops after 30 minutes and picks up where it was at the next message. *Planned:* **Keep**, which lets a session choose a name and become an agent.
 - **Asleep:** the user can put an agent to sleep instead of deleting them. They finish what they're saying, then nothing runs: no heartbeats, events, add-ons or background review. Everything stays on disk until the user wakes them.
 - **Monitors:** status, model, context size, cache hits, lifetime tokens, last error, next heartbeat. Shown where the engine reports them. Any setting shown there can be changed there.
 - **Cache time:** 1 hour by default, or 5 minutes. Works with Claude Code and API providers that support it. Codex, Antigravity and local servers decide for themselves, and the monitor says so.
@@ -212,10 +219,10 @@ crates/
   engine/     shared engine interface, with one translator per engine
   daemon/     keeps agents running, heartbeats, events, add-ons, containers, installing
 app/          GUI: src/ is the window's Rust side, ui/ is the page
+addons/       the add-ons that come with Chameleon, off by default
 docs/         how to make an add-on, for people and helpers
 helpers/      what helpers, background review and the check for risky commands are told
 ```
-*Planned:* `addons/`, for official ones (`discord/` first).
 
 ## Lessons from Hermes
 - Match chats by ID, never by nickname or channel name.
@@ -230,7 +237,7 @@ helpers/      what helpers, background review and the check for risky commands a
 1. **Engine test:** done on Linux with Claude Code, Codex and pi. Still to try: Antigravity, API keys and Windows.
 2. **Profiles + setup**, including memory, transcripts and keepsakes: done.
 3. **Daemon + access:** done on Linux with Claude Code and Codex. Agents keep running, have heartbeats, and work in a container if the user wants. Still to try on real systems: OpenRC, dinit, runit, desktop autostart and Windows.
-4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, a side panel where an agent's settings can be changed, and switches for programs. Still to do: custom panels and buttons, links in messages, and trying it on Windows.
+4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, a side panel where an agent's settings can be changed, switches for programs, and projects. Still to do: custom panels and buttons, links in messages, and trying it on Windows.
 5. **Add-ons + helpers**, including events that wake an agent: works on Linux with Claude Code. Still to do: settings and secrets for add-ons, which Discord needs.
 6. **Discord**, the first real test of the add-on system
 7. **Public release**
