@@ -2,13 +2,11 @@
 //!
 //! The user signs in through Claude Code. Never read or store that login here.
 
-use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
+use crate::{
+    Agent, CHECK, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text,
+};
 use serde_json::{Value, json};
 use std::{fs, io};
-
-/// Claude Code puts the user's email address in every chat, and has no setting to stop that.
-const EMAIL: &str = "Claude Code may show you the user's email address. It's private: don't share it \
-                     or post it anywhere, and don't use it as their name.";
 
 /// Leaves out Claude Code's own tools and the user's Claude Code settings.
 pub fn launch(agent: &Agent) -> io::Result<Launch> {
@@ -28,13 +26,20 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
     .to_vec();
     // Files, because Windows limits how long a command can be.
     let instructions = agent.scratch.join("instructions.md");
-    fs::write(&instructions, format!("{}\n{EMAIL}\n", agent.instructions))?;
+    fs::write(&instructions, &agent.instructions)?;
     args.push(format!("--system-prompt-file={}", instructions.display()));
     if let Some(tools) = &agent.tools {
         let config = agent.scratch.join("claude-mcp.json");
         fs::write(&config, json!({"mcpServers": {"chameleon": tools.config()}}).to_string())?;
         args.push(format!("--mcp-config={}", config.display()));
-        args.push("--allowedTools=mcp__chameleon".into());
+        if tools.check {
+            let settings = agent.scratch.join("claude-settings.json");
+            fs::write(&settings, json!({"hooks": hooks()}).to_string())?;
+            args.push(format!("--settings={}", settings.display()));
+            args.push("--permission-mode=auto".into());
+        } else {
+            args.push("--allowedTools=mcp__chameleon".into());
+        }
     }
     if let Some(model) = &agent.model {
         args.push(format!("--model={model}"));
@@ -44,6 +49,8 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
         args,
         env: vec![
             ("MCP_TOOL_TIMEOUT".into(), (TOOL_SECONDS * 1000).to_string()),
+            // Its own memory goes by folder, so an agent could get what it saved about the user's work.
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()),
             (
                 "CLAUDE_CODE_PROMPT_CACHE_TTL".into(),
                 if agent.long_cache { "1h" } else { "5m" }.into(),
@@ -52,6 +59,16 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
         cwd: agent.cwd.clone(),
         ..Launch::default()
     })
+}
+
+/// Auto mode refuses what looks risky. These let Chameleon ask the user instead.
+fn hooks() -> Value {
+    let hook = json!([{"matcher": "mcp__chameleon__.*", "hooks": [{
+        "type": "mcp_tool", "server": "chameleon", "tool": CHECK, "timeout": TOOL_SECONDS,
+        "input": {"event": "${hook_event_name}", "mode": "${permission_mode}",
+            "tool": "${tool_name}", "arguments": "${tool_input}", "why": "${reason}"}}]}]);
+    // It turns to PermissionRequest after it has refused a few times in a row.
+    json!({"PreToolUse": hook, "PermissionDenied": hook, "PermissionRequest": hook})
 }
 
 pub struct Claude;

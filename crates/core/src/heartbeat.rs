@@ -10,9 +10,16 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Heartbeat {
+    /// Or how long until the next one if they don't choose.
     pub every: Every,
     /// What the agent is told when they wake.
     pub message: String,
+    /// Whether they can change the message.
+    #[serde(default)]
+    pub can_rewrite: bool,
+    /// Whether they can choose when the next one is.
+    #[serde(default)]
+    pub can_choose_next: bool,
 }
 
 /// A length of time such as `30m`, `2h` or `1d`.
@@ -65,6 +72,9 @@ impl From<Every> for String {
 pub struct Beat {
     /// Seconds since 1970. When it was first noticed, if it has never fired.
     pub last: u64,
+    /// When the agent wants the next one.
+    #[serde(default)]
+    pub chosen: Option<u64>,
     /// None until it has fired once, then why it failed, or an empty string.
     pub problem: Option<String>,
 }
@@ -77,7 +87,7 @@ impl Beat {
         if let Ok(beat) = serde_json::from_str(&files::read(&path)?) {
             return Ok(beat);
         }
-        let beat = Beat { last: now, problem: None };
+        let beat = Beat { last: now, ..Beat::default() };
         beat.save(run)?;
         Ok(beat)
     }
@@ -88,7 +98,7 @@ impl Beat {
     }
 
     pub fn next(&self, every: Every) -> u64 {
-        self.last + every.duration().as_secs()
+        self.chosen.unwrap_or(self.last + every.duration().as_secs())
     }
 
     /// Also true if the clock went back, which would otherwise stall it.
@@ -122,6 +132,8 @@ mod tests {
         let first = Beat::load(folder.path(), 1000).unwrap();
         assert!(!first.is_due(hourly, 4599) && first.is_due(hourly, 4600));
         assert_eq!(Beat::load(folder.path(), 9999).unwrap(), first);
+        let chosen = Beat { chosen: Some(2000), ..first };
+        assert!(!chosen.is_due(hourly, 1999) && chosen.is_due(hourly, 2000));
         std::fs::write(folder.path().join("heartbeat.json"), "{broken").unwrap();
         assert_eq!(Beat::load(folder.path(), 50).unwrap().last, 50);
     }

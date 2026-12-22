@@ -1,6 +1,7 @@
 // The Settings window. Each section is a name, an icon and a function that draws it.
 import { icon } from "./icons.js";
-import { box, button, field, iconButton, invoke, make, toggle } from "./parts.js";
+import { box, button, field, iconButton, invoke, make, pronounFields, toggle } from "./parts.js";
+import { programSettings } from "./programs.js";
 import { chosen, say } from "./say.js";
 import { lookSettings } from "./theme.js";
 
@@ -29,7 +30,6 @@ function wordSettings(problem, changed) {
   });
   show();
   return make("div", "stack",
-    make("p", "quiet", "Chameleon uses your word everywhere, here and in the terminal."),
     make("div", "pair", field("One of them", one), field("More than one", many)),
     example,
     button("quiet-button", () => {
@@ -41,7 +41,7 @@ function wordSettings(problem, changed) {
 function startSettings(problem) {
   const place = make("div", "stack", make("p", "quiet waiting", "Checking"));
   invoke("starts_at_login").then((on) => {
-    place.replaceChildren(toggle("Start when I log in", say("Your agents wake up with your computer, and heartbeats keep going without this window."), on, async (wanted, input) => {
+    place.replaceChildren(toggle("Start when I log in", "Heartbeats keep going without this window.", on, async (wanted, input) => {
       input.disabled = true;
       try {
         await invoke("set_start_at_login", { on: wanted });
@@ -55,8 +55,31 @@ function startSettings(problem) {
   return place;
 }
 
+/** The user's name and pronouns. `changed` gets both, with null for empty. */
+export function youFields(you, changed) {
+  const now = { ...you };
+  const name = box("input", { value: now.name ?? "", autocomplete: "off", maxLength: 60 });
+  name.addEventListener("input", () => changed(Object.assign(now, { name: name.value.trim() || null })));
+  return [field("What they call you", name), ...pronounFields(now.pronouns, (pronouns) => changed(Object.assign(now, { pronouns })))];
+}
+
+function youSettings(problem) {
+  const place = make("div", "stack");
+  let saving;
+  invoke("you").then((you) => place.replaceChildren(
+    ...youFields(you, (now) => {
+      clearTimeout(saving);
+      saving = setTimeout(() => invoke("save_you", { you: now }).catch(problem), 400);
+    }),
+    make("p", "quiet", "Starts with each new chat."),
+  ), problem);
+  return place;
+}
+
 const SECTIONS = {
   Look: ["look", lookSettings],
+  You: ["person", youSettings],
+  Programs: ["power", programSettings],
   Words: ["words", wordSettings],
   "Start-up": ["spark", startSettings],
 };

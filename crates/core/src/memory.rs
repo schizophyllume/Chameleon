@@ -1,6 +1,7 @@
 //! What an agent remembers: `MEMORY.md`, which it always sees, and an archive it can search.
 
 use crate::files::{self, invalid};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::{fs, io};
 
@@ -62,6 +63,21 @@ impl Memory {
             0 => Err(invalid("the old text isn't there")),
             count => Err(invalid(format!("the old text is there {count} times; give more of it"))),
         }
+    }
+
+    /// Every file, by its name.
+    pub fn everything(&self) -> io::Result<BTreeMap<String, String>> {
+        let mut all = BTreeMap::from([("MEMORY.md".to_owned(), self.read(None)?)]);
+        if self.has_archive {
+            for name in self.archive_files()? {
+                let path = self.folder.join("archive").join(&name);
+                if path.is_file() {
+                    let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+                    all.insert(format!("archive/{name}"), text);
+                }
+            }
+        }
+        Ok(all)
     }
 
     pub fn archive_files(&self) -> io::Result<Vec<String>> {

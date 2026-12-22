@@ -13,7 +13,10 @@ mod session;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::{fs, io};
 
 pub use session::Session;
@@ -138,7 +141,13 @@ pub struct Agent {
 pub struct ToolServer {
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Let the engine check for risky actions, if it can. The server's hidden [`CHECK`] tool
+    /// hears about each one.
+    pub check: bool,
 }
+
+/// Claude Code calls this before each tool, and when its own check says no.
+pub const CHECK: &str = "check";
 
 impl ToolServer {
     /// The format most MCP clients use.
@@ -173,7 +182,33 @@ pub struct Launch {
 
 /// Whether a program can be found on this computer.
 pub fn is_installed(program: &str) -> bool {
-    which::which(program).is_ok()
+    find(program).is_some()
+}
+
+pub fn find(program: &str) -> Option<PathBuf> {
+    which::which_in(program, Some(path()), ".").ok()
+}
+
+static TERMINAL: OnceLock<OsString> = OnceLock::new();
+
+/// Adds the user's own PATH, for a process that wasn't started from a terminal.
+pub fn also_look_in(path: OsString) {
+    let _ = TERMINAL.set(path);
+}
+
+/// Where programs are: the PATH, then where the engines' installers put things, which doesn't
+/// reach the PATH of something that's already running.
+pub fn path() -> OsString {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    let mut folders: Vec<_> = std::env::split_paths(&own).collect();
+    folders.extend(TERMINAL.get().into_iter().flat_map(std::env::split_paths));
+    folders.extend(std::env::home_dir().map(|home| home.join(".local/bin")));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        folders.extend([local.join("agy/bin"), local.join("Programs/OpenAI/Codex/bin")]);
+    }
+    let mut seen = HashSet::new();
+    folders.retain(|folder| seen.insert(folder.clone()));
+    std::env::join_paths(folders).unwrap_or(own)
 }
 
 /// How long a tool may take. Long enough for a person to answer a question.

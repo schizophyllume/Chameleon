@@ -1,11 +1,12 @@
 //! The daemon: finds agents, starts them, and lets clients in.
 
-use crate::agent::{Agent, Command, Turn};
+use crate::agent::{Agent, Command, Turn, Why};
+use crate::programs::Programs;
 use crate::socket::{Connection, Listener};
 use crate::wire::{Do, Open, State, Status, Update};
-use crate::{models, tools};
-use chameleon_core::profile::Home;
-use std::collections::BTreeMap;
+use crate::{container, models, tools};
+use chameleon_core::profile::{Home, Profile};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, io};
@@ -17,6 +18,9 @@ struct Daemon {
     home: Home,
     program: std::path::PathBuf,
     agents: Mutex<BTreeMap<String, Arc<Agent>>>,
+    /// Being deleted, so they don't start again.
+    leaving: Mutex<BTreeSet<String>>,
+    programs: Programs,
     stop: Notify,
 }
 
@@ -29,8 +33,10 @@ pub async fn run(home: Home) -> io::Result<()> {
     let daemon = Arc::new(Daemon {
         // Found now, because an update can replace it while this is running.
         program: std::env::current_exe()?,
+        programs: Programs::new(home.clone()),
         home,
         agents: Mutex::default(),
+        leaving: Mutex::default(),
         stop: Notify::new(),
     });
     eprintln!("Chameleon is running, with its agents in {}", daemon.home.path().display());
@@ -96,19 +102,22 @@ async fn interrupted() {
 }
 
 impl Daemon {
-    /// Starts new agents, and lets go of ones whose folder is gone.
+    /// Starts new agents, and lets go of ones that are asleep or whose folder is gone.
     fn find_agents(&self) -> io::Result<()> {
-        let found = self.home.agents()?;
         let mut agents = self.agents.lock().unwrap();
+        let mut found = self.home.agents()?;
+        found.retain(|id| !self.leaving.lock().unwrap().contains(id));
         agents.retain(|id, agent| {
-            let stays = found.contains(id);
+            // They get to finish what they're saying.
+            let stays = found.contains(id)
+                && (!self.is_asleep(id) || agent.status().state == State::Replying);
             if !stays {
                 agent.stop();
                 agent.send(Command::Shutdown);
             }
             stays
         });
-        for id in found {
+        for id in found.into_iter().filter(|id| !self.is_asleep(id)) {
             agents
                 .entry(id.clone())
                 .or_insert_with(|| Agent::start(self.home.clone(), id, self.program.clone()));
@@ -116,11 +125,52 @@ impl Daemon {
         Ok(())
     }
 
+    fn is_asleep(&self, id: &str) -> bool {
+        self.home.open(id).is_ok_and(|agent| agent.settings.asleep)
+    }
+
     fn agent(&self, name: &str) -> io::Result<Arc<Agent>> {
-        let id = self.home.open(name)?.id();
+        let profile = self.home.open(name)?;
         self.find_agents()?;
         let agents = self.agents.lock().unwrap();
-        agents.get(&id).cloned().ok_or_else(|| io::Error::other("Chameleon is stopping"))
+        agents.get(&profile.id()).cloned().ok_or_else(|| match profile.settings.asleep {
+            true => {
+                let name = &profile.settings.name;
+                io::Error::other(format!(
+                    "{name} is asleep. To wake them: chameleon wake \"{name}\""
+                ))
+            }
+            false => io::Error::other("Chameleon is stopping"),
+        })
+    }
+
+    async fn delete(&self, name: &str) -> io::Result<()> {
+        let agent = self.home.open(name)?;
+        let mut all = self.home.helpers_of(&agent.id())?;
+        all.push(agent);
+        for profile in all {
+            let id = profile.id();
+            if !self.leaving.lock().unwrap().insert(id.clone()) {
+                return Err(io::Error::other("they're already being deleted"));
+            }
+            let deleted = self.stop_and_delete(&profile).await;
+            self.leaving.lock().unwrap().remove(&id);
+            deleted?;
+        }
+        Ok(())
+    }
+
+    async fn stop_and_delete(&self, profile: &Profile) -> io::Result<()> {
+        let agent = self.agents.lock().unwrap().remove(&profile.id());
+        if let Some(agent) = agent {
+            agent.stop();
+            agent.send(Command::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_secs(8), agent.finished()).await;
+        }
+        if let Err(error) = container::remove(profile).await {
+            eprintln!("warning: {}'s container wasn't removed: {error}", profile.id());
+        }
+        self.home.delete(profile)
     }
 
     async fn serve(&self, mut connection: Connection) -> io::Result<()> {
@@ -137,8 +187,9 @@ impl Daemon {
                 Ok(agent) => chat(&agent, connection).await,
                 Err(error) => connection.send(&Update::Error { text: error.to_string() }).await,
             },
-            Open::Tools { agent } => {
-                tools::serve(self.agent(&agent)?, connection.reader, connection.writer).await
+            Open::Tools { agent, review } => {
+                tools::serve(self.agent(&agent)?, review, connection.reader, connection.writer)
+                    .await
             }
             Open::Models { engine, key } => {
                 let found = models::list(&self.home, engine, key).await;
@@ -151,6 +202,22 @@ impl Daemon {
                 let version = env!("CARGO_PKG_VERSION").into();
                 connection.send(&Status { version, agents }).await
             }
+            Open::Programs => {
+                let found = self.programs.status().await;
+                connection.send(&found.map_err(|error| error.to_string())).await
+            }
+            Open::Switch { program, on } => {
+                let done = self.programs.switch(&program, on).await;
+                connection.send(&done.map_err(|error| error.to_string())).await
+            }
+            Open::Wake { agent, event } => {
+                let woken = self.agent(&agent).and_then(|agent| agent.happened(event));
+                connection.send(&woken.map_err(|error| error.to_string())).await
+            }
+            Open::Delete { agent } => {
+                let deleted = self.delete(&agent).await;
+                connection.send(&deleted.map_err(|error| error.to_string())).await
+            }
             Open::Stop => {
                 self.stop.notify_one();
                 Ok(())
@@ -161,21 +228,26 @@ impl Daemon {
 
 async fn chat(agent: &Agent, mut connection: Connection) -> io::Result<()> {
     let (mut updates, waiting) = agent.follow();
+    let state = agent.status().state;
     let hello = Update::Hello {
         name: agent.profile()?.settings.name,
         version: env!("CARGO_PKG_VERSION").into(),
-        chatting: agent.status().state != State::Asleep,
+        chatting: state != State::Asleep,
+        replying: state == State::Replying,
     };
     connection.send(&hello).await?;
     for ask in waiting {
         connection.send(&ask).await?;
     }
+    let finished = agent.finished();
+    tokio::pin!(finished);
     loop {
         tokio::select! {
+            () = &mut finished => return connection.send(&Update::Ended).await,
             request = connection.next() => match request? {
                 None => return Ok(()),
                 Some(Do::Say { id, text, files }) => {
-                    let turn = Turn { id: Some(id), text, files, heartbeat: false };
+                    let turn = Turn { id: Some(id), text, files, why: Why::User };
                     agent.send(Command::Say(turn));
                 }
                 Some(Do::Answer { ask, allow }) => agent.answer(ask, allow),

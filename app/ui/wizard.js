@@ -1,21 +1,27 @@
-// Making someone new, one question at a time. To add a question, add it to QUESTIONS.
+// Making someone new, one question at a time. To add a question, add it to QUESTIONS, its first
+// answer to `answers` in openWizard, and what gets saved to makeThem.
 import { icon } from "./icons.js";
-import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, sayTime, toggle } from "./parts.js";
-import { say } from "./say.js";
-import { themeCards } from "./theme.js";
+import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
+import { refer, referAll, say, speakOf } from "./say.js";
+import { extraFields, pickSource, wakeFields } from "./extras.js";
+import { youFields } from "./settings.js";
+import { setUp, updateOffer } from "./setup.js";
+import { cornerCards, fontFields, themeCards } from "./theme.js";
+import { isReviewed, reviewToggle, sayPrivate, toldFields } from "./told.js";
 
 const place = document.getElementById("wizard");
 
 const MEMORIES = [
-  { id: "archive", icon: "archive", name: "Notes and an archive", about: "A short memory they always see, and a bigger one they search when they need it. Good for someone you'll know a long time." },
-  { id: "file", icon: "file", name: "Just notes", about: "One short memory they always see. Simple, and cheap to run." },
+  { id: "archive", icon: "archive", name: "Notes and an archive", about: "A short memory they always see, and a bigger one they search." },
+  { id: "file", icon: "file", name: "Just notes", about: "One short memory they always see." },
   { id: "none", icon: "none", name: "No memory", about: "Every chat starts fresh." },
+  { id: "custom", icon: "helper", name: "Custom", about: "Describe it, and a helper builds it with you." },
 ];
 const ENGINES = [
-  { id: "claude", icon: "spark", name: "Claude Code", about: "Your own copy, with your Claude plan or key" },
-  { id: "codex", icon: "code", name: "Codex", about: "Your own copy, with your ChatGPT plan or key" },
-  { id: "antigravity", icon: "look2", name: "Antigravity", about: "Your own copy, with your Google account" },
-  { id: "provider", icon: "cloud", name: "An API key", about: "OpenRouter, Anthropic, OpenAI and many others" },
+  { id: "claude", icon: "spark", name: "Claude Code", about: "Your Claude plan or key" },
+  { id: "codex", icon: "code", name: "Codex", about: "Your ChatGPT plan or key" },
+  { id: "antigravity", icon: "look2", name: "Antigravity", about: "Your Google account" },
+  { id: "provider", icon: "cloud", name: "An API key", about: "OpenRouter, Anthropic, OpenAI and others" },
   { id: "endpoint", icon: "server", name: "Local or reseller", about: "Anything with an address, such as Ollama" },
 ];
 // Names are pi's own. Any other name it knows can be typed.
@@ -24,66 +30,143 @@ const PROVIDERS = [
   ["deepseek", "DeepSeek"], ["mistral", "Mistral"], ["groq", "Groq"], ["xai", "xAI"], ["moonshotai", "Moonshot"], ["zai", "Z.ai"],
 ].map(([id, name]) => ({ id, name }));
 const SERVERS = [
-  { id: "http://localhost:11434/v1", name: "Ollama", about: "On this computer" },
-  { id: "http://localhost:1234/v1", name: "LM Studio", about: "On this computer" },
-  { id: "http://localhost:8080/v1", name: "llama.cpp", about: "On this computer" },
+  { id: "http://localhost:11434/v1", name: "Ollama", about: "localhost:11434" },
+  { id: "http://localhost:1234/v1", name: "LM Studio", about: "localhost:1234" },
+  { id: "http://localhost:8080/v1", name: "llama.cpp", about: "localhost:8080" },
 ];
 const PICTURES = [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }];
 
 const named = (list, id) => list.find((item) => item.id === id)?.name ?? id;
-const usesKey = ({ engine }) => engine === "provider" || engine === "endpoint";
+const usesPi = (part) => part === "provider" || part === "endpoint";
+const usesKey = ({ engine }) => usesPi(engine);
 const connection = (answers) => (answers.engine === "provider" ? answers.provider : answers.url).trim();
-/** Set when they've been named, so questions can use it. */
-const them = ({ name }) => name.trim() || "them";
+
+const partName = (part) => (usesPi(part) ? "pi" : part === "container" ? "their container" : named(ENGINES, part));
+const sayNeed = (part, need) =>
+  !need ? "" : need.do === "sign_in" ? "Not signed in" : usesPi(part) ? "Needs pi" : "Not installed";
+
+/** Its page stays in the wizard after it's done, so going back works. */
+function noteNeed(answers, part) {
+  if (answers.needs[part] && !answers.settingUp.includes(part)) answers.settingUp.push(part);
+}
+
+const setUpPage = (part, answers, wizard) => setUp({
+  part, name: partName(part), need: answers.needs[part],
+  changed: (need) => wizard.set({ needs: { ...answers.needs, [part]: need } }),
+});
+
+/** What the review says for things that aren't set up. The summary on the left leaves them out. */
+const NOTHING = { extras: "None", heartbeat: "Off", wake: "Nothing else" };
 
 /**
  * Each question has a `title`, and `draw(answers, wizard)` for its page. It can have:
- * `about`, `when` it's asked, whether it's `ready` to move on, and what the review says it is.
+ * `about`, `when` it's asked, whether it's `ready` to move on, a `check` before that, and an
+ * `icon` and `review` (its label, answer and a detail) if it belongs on the last page.
  */
 const QUESTIONS = {
   welcome: {
-    title: () => "Hi. Pick a look",
-    about: () => say("Then you'll make your first agent. You can change everything later."),
+    title: () => "Pick a look",
     when: (answers) => answers.first,
-    draw: (_, wizard) => [themeCards(wizard.problem)],
+    draw: (_, wizard) => [themeCards(wizard.problem), cornerCards(wizard.problem), fontFields(wizard.problem)],
+  },
+  terms: {
+    title: () => "Before you start",
+    when: (answers) => answers.first,
+    draw(_, wizard) {
+      const list = make("ul", "terms");
+      invoke("terms").then((terms) => list.replaceChildren(...terms.map((term) => make("li", "", say(term)))), wizard.problem);
+      return [list];
+    },
+  },
+  you: {
+    title: () => "Who are you?",
+    when: (answers) => answers.first,
+    check: (answers) => invoke("save_you", { you: answers.you }),
+    draw(answers, wizard) {
+      return youFields(answers.you, (you) => wizard.set({ you }));
+    },
   },
   memory: {
+    icon: "memory",
     title: () => "How should they remember?",
-    about: () => "This shapes them the most, so it comes first.",
-    review: (answers) => ["Memory", named(MEMORIES, answers.memory), answers.transcripts ? "Keeps a full record" : "No full record"],
-    draw: (answers, wizard) => [
-      choices({ items: MEMORIES, chosen: answers.memory, label: "Memory", pick: (item) => wizard.set({ memory: item.id }) }),
-      toggle("Keep a full record of every chat", "Plain files in their folder. Only you see them.", answers.transcripts, (on) => wizard.set({ transcripts: on })),
-      toggle("Give them a keepsakes folder", "For pictures and moments they want to keep.", answers.keepsakes, (on) => wizard.set({ keepsakes: on })),
-    ],
+    ready: (answers) => answers.memory !== "custom" || Boolean(answers.memoryWish.trim()),
+    review: (answers) => ["Memory", named(MEMORIES, answers.memory), [
+      answers.transcripts ? `Full record${answers.private_transcripts ? ", only for you" : ""}` : "No full record",
+      isReviewed(answers) && "background review",
+    ].filter(Boolean).join(", ")],
+    draw(answers, wizard) {
+      const record = make("div", "stack");
+      const change = (more) => {
+        wizard.set(more);
+        drawRecord();
+      };
+      const drawRecord = () => {
+        const { transcripts, private_transcripts, memory } = answers;
+        const privately = toggle("Keep the record private", refer(sayPrivate(answers)), private_transcripts, (on) => change({ private_transcripts: on }));
+        privately.classList.add("inside");
+        const at = [...record.querySelectorAll("input")].indexOf(document.activeElement);
+        record.replaceChildren(
+          toggle("Keep a full record of every chat", transcripts && private_transcripts ? "" : refer("They can look back through it."), transcripts, (on) => change({ transcripts: on })),
+          ...(transcripts ? [privately] : []),
+          ...(["archive", "file"].includes(memory) ? [reviewToggle(answers, (on) => change({ background_review: on }))] : []));
+        record.querySelectorAll("input")[at]?.focus();
+      };
+      drawRecord();
+      const wish = box("textarea", { rows: 4, value: answers.memoryWish, placeholder: "What do you want? A link to a project works too." });
+      wish.setAttribute("aria-label", "What do you want?");
+      wish.addEventListener("input", () => wizard.set({ memoryWish: wish.value }));
+      wish.hidden = answers.memory !== "custom";
+      return [
+        choices({
+          items: referAll(MEMORIES), chosen: answers.memory, label: "Memory",
+          pick(item) {
+            change({ memory: item.id });
+            wish.hidden = item.id !== "custom";
+            if (!wish.hidden) wish.focus();
+          },
+        }),
+        wish,
+        record,
+        toggle(refer("Give them a keepsakes folder"), refer("Pictures and moments they want to keep."), answers.keepsakes, (on) => wizard.set({ keepsakes: on })),
+      ];
+    },
   },
   engine: {
+    icon: "spark",
     title: () => "What do they run on?",
     ready: (answers) => Boolean(answers.engine),
     review: (answers) => ["Runs on", named(ENGINES, answers.engine)],
+    check: (answers) => noteNeed(answers, answers.engine),
     draw(answers, wizard) {
       const list = make("div", "", make("p", "quiet waiting", "Seeing what you have"));
-      invoke("engines").then((installed) => {
-        const items = ENGINES.map((engine) => ({
-          ...engine,
-          state: installed[engine.id] ? "" : engine.id === "provider" || engine.id === "endpoint" ? "Needs pi, which isn't installed yet" : "Not installed yet",
-        }));
+      Promise.all(ENGINES.map(({ id }) => invoke("need", { part: id }))).then((needs) => {
+        const items = ENGINES.map((engine, at) => ({ ...engine, state: sayNeed(engine.id, needs[at]) }));
+        answers.needs = Object.fromEntries(ENGINES.map(({ id }, at) => [id, needs[at]]));
         if (!answers.engine) wizard.set({ engine: items.find((item) => !item.state)?.id });
         list.replaceChildren(choices({
-          items, chosen: answers.engine, label: "What they run on", grid: true,
+          items, chosen: answers.engine, label: refer("What they run on"), grid: true,
           pick: (item) => item.id !== answers.engine && wizard.set({ engine: item.id, model: undefined, modelName: undefined }),
         }));
       }, wizard.problem);
       return [list];
     },
   },
+  engineSetUp: {
+    title: (answers) => `Set up ${partName(answers.engine)}`,
+    when: (answers) => answers.settingUp.includes(answers.engine),
+    ready: (answers) => !answers.needs[answers.engine],
+    draw: (answers, wizard) => [setUpPage(answers.engine, answers, wizard)],
+  },
   connection: {
+    icon: "key",
     title: (answers) => (answers.engine === "provider" ? "Whose API is it?" : "Where is it?"),
     when: usesKey,
-    ready: (answers) => Boolean(connection(answers)),
+    // It starts filled in, so it only counts once they've seen it.
+    ready: (answers) => answers.connected === answers.engine && Boolean(connection(answers)),
     review: (answers) => answers.engine === "provider"
       ? ["Provider", named(PROVIDERS, answers.provider)] : ["Address", named(SERVERS, answers.url), answers.url],
     draw(answers, wizard) {
+      answers.connected = answers.engine;
       const [part, items, other] = answers.engine === "provider"
         ? ["provider", PROVIDERS, "Another one, by the name pi uses"] : ["url", SERVERS, "Another address"];
       const key = box("input", { type: "password", autocomplete: "off", value: answers.key });
@@ -122,43 +205,57 @@ const QUESTIONS = {
       drawList();
       lookForKey();
       return [list, field(other, own),
-        field(part === "url" ? "API key, if it needs one" : "API key", key, "Kept in your system's keyring, not in their folder.")];
+        field(part === "url" ? "API key, if it needs one" : "API key", key, "Goes in your system's keyring.")];
     },
   },
   model: {
+    icon: "model",
     title: () => "Which model?",
     when: (answers) => answers.engine !== "antigravity",
     ready: (answers) => !usesKey(answers) || Boolean(answers.model),
-    review: (answers) => ["Model", answers.modelName ?? answers.model ?? "Its default"],
-    draw: (answers, wizard) => [modelChoices({
-      load: () => invoke("models", {
-        engine: { ...engineOf(answers), ...(usesKey(answers) && { model: "" }) },
-        key: usesKey(answers) ? answers.key.trim() : "",
-      }),
-      chosen: answers.model ?? null,
-      pick: (model) => wizard.set({ model: model.id, modelName: model.name }),
-    })],
+    review: (answers) => ["Model", answers.modelName ?? answers.model ?? `${partName(answers.engine)}'s default`],
+    draw(answers, wizard) {
+      const list = make("div");
+      const drawList = () => list.replaceChildren(modelChoices({
+        load: () => invoke("models", {
+          engine: { ...engineOf(answers), ...(usesKey(answers) && { model: "" }) },
+          key: usesKey(answers) ? answers.key.trim() : "",
+        }),
+        chosen: answers.model ?? null,
+        pick: (model) => wizard.set({ model: model.id, modelName: model.name }),
+      }));
+      drawList();
+      return [...(usesKey(answers) ? [] : [updateOffer(answers.engine, partName(answers.engine), drawList)]), list];
+    },
   },
   access: {
+    icon: "ask",
     title: () => "What can they touch?",
-    about: () => "They always have their own folder. Nothing else of yours, unless you add it here.",
-    review({ access: { folders, shell, ask } }) {
-      const count = folders.length === 1 ? "1 folder" : `${folders.length} folders`;
-      const reach = [folders.length && count, shell && "commands"].filter(Boolean).join(" and ");
-      return ["Can touch", reach || "Only their own things", reach && (ask ? "Asks you first" : "Doesn't ask first")];
+    review: (answers) => ["Can touch", ...sayAccess(answers.access)],
+    async check(answers) {
+      const { reach, shell } = answers.access;
+      answers.contained = reach === "container" && shell;
+      if (!answers.contained) return;
+      answers.needs.container = await invoke("need", { part: "container" });
+      noteNeed(answers, "container");
     },
-    draw: (answers, wizard) => [accessFields(answers.access, (access) => wizard.set({ access: { ...access, folders: [...access.folders] } }), wizard.problem)],
+    draw: (answers, wizard) => [accessFields(answers.access, (access) => wizard.set({ access: { ...access } }), wizard.problem,
+      { kind: answers.engine, privateRecord: answers.transcripts && answers.private_transcripts })],
+  },
+  containerSetUp: {
+    title: () => "Set up their container",
+    when: (answers) => answers.contained && answers.settingUp.includes("container"),
+    ready: (answers) => !answers.needs.container,
+    draw: (answers, wizard) => [setUpPage("container", answers, wizard)],
   },
   who: {
+    icon: "person",
     title: () => "Who are they?",
-    ready: (answers) => Boolean(answers.name.trim()),
-    review: (answers) => ["Name", answers.name.trim(), answers.user.trim() && `Calls you ${answers.user.trim()}`],
-    check: (answers) => invoke("check_name", { name: answers.name }),
+    ready: (answers) => answers.name_later || Boolean(answers.name.trim()),
+    review: ({ name, name_later, pronouns, pronouns_later }) =>
+      ["Name", name_later ? refer("Up to them") : name.trim(), pronouns_later ? refer("Pronouns up to them") : pronouns],
+    check: (answers) => answers.name_later || invoke("check_name", { name: answers.name }),
     draw(answers, wizard) {
-      const name = box("input", { value: answers.name, autocomplete: "off", maxLength: 60 });
-      name.addEventListener("input", () => wizard.set({ name: name.value }));
-      const user = box("input", { value: answers.user, autocomplete: "off", maxLength: 60 });
-      user.addEventListener("input", () => wizard.set({ user: user.value }));
       const picture = make("div", "pictures");
       const drawPicture = () => picture.replaceChildren(
         button("quiet-button", async () => {
@@ -175,37 +272,121 @@ const QUESTIONS = {
           drawPicture();
         }, "Take it away")] : []));
       drawPicture();
-      return [field("Their name", name), picture, field("What they call you", user, "You can leave this empty.")];
+      return [
+        ...pickOrType({
+          label: refer("Their name"), value: answers.name, picks: [], later: answers.name_later,
+          changed: (name, name_later) => wizard.set({ name: name ?? "", name_later }),
+        }),
+        ...pronounFields(answers.pronouns, (pronouns, pronouns_later) => {
+          speakOf(pronouns);
+          wizard.set({ pronouns, pronouns_later });
+        }, answers.pronouns_later),
+        picture];
     },
   },
   soul: {
-    title: (answers) => `What is ${them(answers)} like?`,
-    about: () => "Write it the way you'd describe a person. Or leave it empty, and let them find out.",
+    icon: "words",
+    title: ({ name }) => (name.trim() ? `What is ${name.trim()} like?` : "What are they like?"),
+    about: () => "If you're migrating from another provider, add their SOUL.md or persona file here.",
     review: (answers) => ["Personality", answers.soul.trim() ? answers.soul.trim().split("\n")[0] : "Blank for now"],
     draw(answers, wizard) {
       const words = box("textarea", { rows: 11, value: answers.soul });
       words.setAttribute("aria-label", "Personality");
       words.addEventListener("input", () => wizard.set({ soul: words.value }));
-      return [words];
+      const load = button("quiet-button", async () => {
+        try {
+          const file = await window.__TAURI__.dialog.open({});
+          if (!file) return;
+          words.value = (await invoke("read_persona", { file })).trim();
+          wizard.set({ soul: words.value });
+        } catch (error) {
+          wizard.problem(error);
+        }
+      }, icon("file"), "Choose a file");
+      const bring = make("div", "pictures");
+      const drawBring = () => bring.replaceChildren(load,
+        ...(answers.memory === "none" ? [] : answers.source
+          ? [make("span", "given", icon("folder"), refer("A helper will bring their memories from "), answers.source.split(/[\\/]/).filter(Boolean).at(-1) ?? answers.source,
+            iconButton("close", "Don't bring it in", () => {
+              wizard.set({ source: null });
+              drawBring();
+            }))]
+          : [button("quiet-button", async () => {
+            try {
+              wizard.set({ source: await pickSource() });
+              drawBring();
+            } catch (error) {
+              wizard.problem(error);
+            }
+          }, icon("memory"), refer("Bring their memories")),
+          // The second "them" is the memories, so it isn't referred.
+          make("small", "", refer("Pick their old folder,"), " and a helper copies them in.")]));
+      drawBring();
+      return [bring, words, toggle(refer("Let them edit this"), refer("Their pronouns too. You see each change."), answers.can_edit_self, (on) => wizard.set({ can_edit_self: on }))];
+    },
+  },
+  extras: {
+    icon: "addon",
+    title: () => "Add-ons and skills?",
+    review({ addons, addonNames, skills, addonWish }) {
+      const on = [...addons.map((id) => addonNames[id] ?? id), ...skills].join(", ");
+      const helper = addonWish.trim() && "A helper will make one";
+      return ["Add-ons and skills", on || helper || NOTHING.extras, on && helper];
+    },
+    draw(answers, wizard) {
+      const wish = box("textarea", { rows: 4, value: answers.addonWish, placeholder: "What do you want? A link to a project works too." });
+      wish.setAttribute("aria-label", "What do you want?");
+      wish.addEventListener("input", () => wizard.set({ addonWish: wish.value }));
+      wish.hidden = !answers.addonWish;
+      const make_one = toggle("Make one with a helper", "", !wish.hidden, (on) => {
+        wish.hidden = !on;
+        if (on) wish.focus();
+        else wizard.set({ addonWish: (wish.value = "") });
+      });
+      return [extraFields(answers, (now) => wizard.set({ addons: [...now.addons], skills: [...now.skills], addonNames: now.names }), wizard.problem, make_one, wish)];
     },
   },
   heartbeat: {
-    title: () => "Should they wake up on their own?",
-    about: () => "A heartbeat gives them time that isn't about you. It uses your plan or credit each time.",
-    review: ({ heartbeat }) => ["Heartbeat", heartbeat ? `Every ${sayTime(heartbeat.every)}` : "Off"],
+    icon: "heartbeat",
+    title: () => "Set up heartbeats?",
+    about: () => "Wakes them on a timer, for time of their own.",
+    review: ({ heartbeat }) => ["Heartbeat", heartbeat ? `Every ${sayTime(heartbeat.every)}` : NOTHING.heartbeat],
     draw: (answers, wizard) => [heartbeatFields(answers.heartbeat, (heartbeat) => wizard.set({ heartbeat }))],
+  },
+  wake: {
+    icon: "bell",
+    title: () => "What else can wake them?",
+    about: () => "Add-ons can, and so can any script.",
+    review: ({ wake }) => ["Wakes for", wake.map((rule) => rule.on).join(", ") || NOTHING.wake],
+    draw: (answers, wizard) => [wakeFields(answers, answers.addons, slug(answers.name || say("New agent")), (now) => wizard.set(now), wizard.problem)],
+  },
+  told: {
+    icon: "look2",
+    title: () => "What they're told",
+    about: () => "At the start of every chat, in this order.",
+    review: ({ prompt }) => ["What they're told", Object.keys(prompt).length ? "With your changes" : "The usual"],
+    draw: (answers, wizard) => [toldFields({
+      load: () => invoke("would_be_told", { settings: settingsOf(answers), soul: answers.soul, prompt: answers.prompt }),
+      change(id, text) {
+        const { [id]: _, ...prompt } = answers.prompt;
+        wizard.set({ prompt: text === null ? prompt : { ...prompt, [id]: text } });
+        return true;
+      },
+      pages: Object.fromEntries([["name", "who"], ["soul", "soul"], ...(answers.first ? [["you", "you"]] : [])].map(([part, page]) => [part, () => wizard.go(page, "told")])),
+      problem: wizard.problem,
+      live: true,
+      time: { on: answers.tell_time, changed: (tell_time) => wizard.set({ tell_time }) },
+    })],
   },
   review: {
     title: () => "Does this look right?",
-    about: () => "Click anything to change it.",
     draw: (answers, wizard) => [make("div", "card rows", ...asked(answers).filter((id) => QUESTIONS[id].review).map((id) => {
       const [label, value, more] = QUESTIONS[id].review(answers);
       return button("row", () => wizard.go(id),
-        icon(ICONS[id]), make("span", "", make("small", "", label), make("b", "", value), ...(more ? [make("small", "", more)] : [])), icon("next"));
+        icon(QUESTIONS[id].icon), make("span", "", make("small", "", refer(label)), make("b", "", value), ...(more ? [make("small", "", more)] : [])), icon("next"));
     }))],
   },
 };
-const ICONS = { memory: "memory", engine: "spark", connection: "key", model: "model", access: "ask", who: "person", soul: "words", heartbeat: "heartbeat" };
 
 const asked = (answers) => Object.keys(QUESTIONS).filter((id) => QUESTIONS[id].when?.(answers) ?? true);
 
@@ -216,18 +397,46 @@ function engineOf({ engine, provider, url, model }) {
   return model ? { kind: engine, model } : { kind: engine };
 }
 
+/** Close enough to their folder's name for showing a command. */
+const slug = (name) => name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-");
+
+/** Makes them, then any helpers. Returns their ID, and the helpers with what to say to each. */
+async function makeAll(answers) {
+  const agent = await makeThem(answers);
+  const helpers = [];
+  const help = async (job, say, source = null) => helpers.push({ id: await invoke("make_helper", { job, agent, source }), say });
+  if (answers.memory === "custom") await help("memory", answers.memoryWish.trim());
+  if (answers.source && answers.memory !== "none") await help("import", "Bring their memories in, please.", answers.source);
+  if (answers.addonWish.trim()) await help("addon", answers.addonWish.trim());
+  return { agent, helpers };
+}
+
+/** As they go in their profile. */
+const settingsOf = (answers) => ({
+  name: answers.name.trim(),
+  pronouns: answers.pronouns,
+  up_to_them: [...(answers.name_later ? ["name"] : []), ...(answers.pronouns_later ? ["pronouns"] : [])],
+  tell_time: answers.tell_time,
+  // Until the helper has made something better.
+  memory: answers.memory === "custom" ? "archive" : answers.memory,
+  transcripts: answers.transcripts,
+  private_transcripts: answers.transcripts && answers.private_transcripts,
+  background_review: isReviewed(answers),
+  can_edit_self: answers.can_edit_self,
+  keepsakes: answers.keepsakes,
+  engine: engineOf(answers),
+  access: answers.access,
+  heartbeat: answers.heartbeat,
+  addons: answers.addons,
+  skills: answers.skills,
+  wake: answers.wake,
+  missed: answers.missed,
+});
+
 const makeThem = (answers) => invoke("create", {
-  settings: {
-    name: answers.name.trim(),
-    user: answers.user.trim() || null,
-    memory: answers.memory,
-    transcripts: answers.transcripts,
-    keepsakes: answers.keepsakes,
-    engine: engineOf(answers),
-    access: answers.access,
-    heartbeat: answers.heartbeat,
-  },
+  settings: settingsOf(answers),
   soul: answers.soul,
+  prompt: answers.prompt,
   picture: answers.picture,
   key: usesKey(answers) ? answers.key.trim() : "",
 });
@@ -236,17 +445,19 @@ const makeThem = (answers) => invoke("create", {
 let answers;
 let now;
 
-/** `made` gets the new ID. Without anyone to go back to, `first`, it can't be closed. */
-export function openWizard({ first, user, made, cancel }) {
+/** `made` gets the new ID and any helpers, from makeAll. Without anyone to go back to, `first`, it can't be closed. */
+export function openWizard({ first, made, cancel }) {
   answers ??= {
-    memory: "archive", transcripts: true, keepsakes: true, engine: undefined, provider: "openrouter", url: SERVERS[0].id, key: "",
-    model: undefined, modelName: undefined, access: { folders: [], shell: false, ask: true },
-    name: "", picture: null, preview: null, user: user ?? "", soul: "", heartbeat: null,
+    memory: "archive", transcripts: true, private_transcripts: false, background_review: false, can_edit_self: true, keepsakes: true, engine: undefined, provider: "openrouter", url: SERVERS[0].id, key: "",
+    model: undefined, modelName: undefined, needs: {}, settingUp: [], contained: false, access: { reach: "container", folders: [], shell: true, ask: "never" },
+    you: { name: null, pronouns: null }, name: "", name_later: false, pronouns: null, pronouns_later: false, tell_time: false, picture: null, preview: null, soul: "", heartbeat: null,
+    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, skills: [], wake: [], missed: "keep", prompt: {},
   };
   answers.first = first;
   if (!asked(answers).includes(now)) now = asked(answers)[0];
-  /** How far they've got, so a change from the review can go straight back to it. */
-  let reviewed = now === "review";
+  /** Where a change goes straight back to, instead of asking every question again. */
+  let returnTo = null;
+  speakOf(answers.pronouns);
 
   const portrait = make("div", "portrait");
   const progress = make("div", "progress");
@@ -266,7 +477,9 @@ export function openWizard({ first, user, made, cancel }) {
       wrong.hidden = false;
       wrong.scrollIntoView({ block: "nearest" });
     },
-    go(id) {
+    /** `from` is where to come back to. */
+    go(id, from) {
+      if (from) returnTo = from;
       now = id;
       draw();
     },
@@ -285,19 +498,18 @@ export function openWizard({ first, user, made, cancel }) {
     next.disabled = true;
     try {
       if (now === "review") {
-        const id = await makeThem(answers);
+        const all = await makeAll(answers);
         answers = now = undefined;
         close();
-        return await made(id);
+        return await made(all);
       }
       await question.check?.(answers);
     } catch (error) {
       wizard.problem(error);
       return drawAround();
     }
-    // After the first time through, one change shouldn't mean every question again.
     const unanswered = asked(answers).find((id) => !(QUESTIONS[id].ready?.(answers) ?? true));
-    if (reviewed) wizard.go(unanswered ?? "review");
+    if (returnTo) wizard.go(unanswered ?? returnTo);
     else step(1);
   }
 
@@ -315,13 +527,15 @@ export function openWizard({ first, user, made, cancel }) {
     progress.setAttribute("aria-label", `Step ${at + 1} of ${steps.length}`);
     back.hidden = at === 0;
     next.disabled = !(QUESTIONS[now].ready?.(answers) ?? true);
-    next.replaceChildren(...(now === "review" ? [icon("check"), `Make ${them(answers)}`]
-      : reviewed ? ["Done"] : [now === "welcome" ? "Start" : "Next", icon("next")]));
+    next.replaceChildren(...(now === "review" ? [icon("check"), `Make ${answers.name.trim() || refer("them")}`]
+      : returnTo ? ["Done"] : [{ welcome: "Start", terms: "I agree" }[now] ?? "Next", icon("next")]));
 
     const known = answers.name.trim() || answers.preview;
     const facts = steps.slice(0, now === "review" ? steps.length : at + 1)
-      .filter((id) => QUESTIONS[id].review && id !== "who" && id !== "soul" && (QUESTIONS[id].ready?.(answers) ?? true))
-      .map((id) => make("li", "", icon(ICONS[id]), make("span", "", QUESTIONS[id].review(answers)[1])));
+      .filter((id) => QUESTIONS[id].review && !["who", "soul", "told"].includes(id) && (QUESTIONS[id].ready?.(answers) ?? true))
+      .map((id) => [id, QUESTIONS[id].review(answers)[1]])
+      .filter(([id, value]) => value !== NOTHING[id])
+      .map(([id, value]) => make("li", "", icon(QUESTIONS[id].icon), make("span", "", value)));
     portrait.replaceChildren(
       known ? face(answers.name, answers.preview) : mark(),
       make("h2", "", answers.name.trim() || (now === "welcome" ? "Chameleon" : say("New agent"))),
@@ -329,13 +543,14 @@ export function openWizard({ first, user, made, cancel }) {
   }
 
   function draw() {
-    if (now === "review") reviewed = true;
+    if (now === "review") returnTo = "review";
+    else if (now === returnTo) returnTo = null;
     const question = QUESTIONS[now];
     wrong.hidden = true;
-    const title = make("h1", "", question.title(answers));
+    const title = make("h1", "", refer(question.title(answers)));
     title.tabIndex = -1;
     const about = question.about?.(answers);
-    page.replaceChildren(title, ...(about ? [make("p", "quiet", about)] : []), ...question.draw(answers, wizard), wrong);
+    page.replaceChildren(title, ...(about ? [make("p", "quiet", refer(about))] : []), ...question.draw(answers, wizard), wrong);
     drawAround();
     page.scrollTop = 0;
     (page.querySelector("input:not([type=checkbox], [type=search], [type=number], [type=password]), .question > textarea") ?? title).focus();

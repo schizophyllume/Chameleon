@@ -2,16 +2,26 @@
 //!
 //! The terminal and the GUI are both just clients: closing one doesn't stop an agent.
 
+pub mod addons;
 mod agent;
+mod check;
+pub mod container;
+mod edits;
+pub mod install;
+mod judge;
 mod models;
+mod programs;
+mod review;
 mod server;
 mod shell;
 mod socket;
 mod tools;
+pub use tools::own as own_tools;
 pub mod wire;
 
+pub use programs::{running, services};
 pub use server::run;
-pub use socket::{Connection, connect, status};
+pub use socket::{Connection, ask, connect, status};
 
 pub(crate) fn now() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

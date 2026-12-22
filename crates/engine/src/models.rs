@@ -4,6 +4,7 @@ use crate::pi::{self, Source};
 use crate::{Agent, Event, Launch, Message, Protocol, Session, Step, text};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,9 @@ pub struct Model {
     pub id: Option<String>,
     pub name: String,
     pub about: String,
+    /// Whether the engine keeps it apart from its newer ones.
+    #[serde(default)]
+    pub older: bool,
 }
 
 type Read = fn(&Value) -> Option<Vec<Model>>;
@@ -79,8 +83,20 @@ fn claude(message: &Value) -> Option<Vec<Model>> {
         id: model["value"].as_str().filter(|id| *id != "default").map(String::from),
         name: text(&model["displayName"]),
         about: text(&model["description"]),
+        older: model["overflow"] == true,
     };
-    (message["type"] == "control_response").then(|| list(models).map(read).collect())
+    (message["type"] == "control_response").then(|| {
+        let mut models: Vec<_> = list(models).map(read).collect();
+        // Before 2.1.354 it didn't say, but listed the newest of each family first.
+        if !models.iter().any(|model| model.older) {
+            let mut families = HashSet::new();
+            for model in &mut models {
+                let family = model.name.split(' ').next().unwrap_or_default().to_owned();
+                model.older = !families.insert(family);
+            }
+        }
+        models
+    })
 }
 
 fn codex(message: &Value) -> Option<Vec<Model>> {
@@ -88,12 +104,15 @@ fn codex(message: &Value) -> Option<Vec<Model>> {
         id: None,
         name: "Codex's default".into(),
         about: "Whatever your Codex is set to".into(),
+        older: false,
     };
     let models = list(&message["result"]["data"]).filter(|model| model["hidden"] != true);
     let models = models.map(|model| Model {
         id: model["id"].as_str().map(String::from),
         name: text(&model["displayName"]),
         about: text(&model["description"]),
+        // Codex only says so in words.
+        older: text(&model["description"]).starts_with("Legacy"),
     });
     (message["id"] == 2).then(|| [default].into_iter().chain(models).collect())
 }
@@ -103,6 +122,7 @@ fn pi(message: &Value) -> Option<Vec<Model>> {
         id: model["id"].as_str().map(String::from),
         name: text(&model["name"]),
         about: text(&model["id"]),
+        older: false,
     };
     (message["command"] == "get_available_models")
         .then(|| list(&message["data"]["models"]).map(read).collect())
@@ -178,7 +198,13 @@ pub async fn of_provider(
 /// The answer to `GET /models`, from anything that speaks OpenAI's API.
 pub fn of_endpoint(answer: &Value) -> Vec<Model> {
     let models = list(&answer["data"]).filter_map(|model| model["id"].as_str());
-    models.map(|id| Model { id: Some(id.into()), name: id.into(), about: String::new() }).collect()
+    let read = |id: &str| Model {
+        id: Some(id.into()),
+        name: id.into(),
+        about: String::new(),
+        older: false,
+    };
+    models.map(read).collect()
 }
 
 #[cfg(test)]
@@ -193,6 +219,13 @@ mod tests {
                        {"value": "opus", "displayName": "Opus 5.5", "description": "b"}]}}}));
         let ids = |models: &[Model]| models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&models.unwrap()), [None, Some("opus".into())]);
+        let models = claude(&json!({"type": "control_response", "response": {"response": {
+            "models": [{"value": "opus", "displayName": "Opus 5.5"},
+                       {"value": "a", "displayName": "Opus 5"}]}}}));
+        assert_eq!(models.unwrap().iter().map(|m| m.older).collect::<Vec<_>>(), [false, true]);
+        let old = json!({"value": "a", "displayName": "A", "description": "", "overflow": true});
+        let old = json!({"type": "control_response", "response": {"response": {"models": [old]}}});
+        assert!(claude(&old).unwrap()[0].older);
 
         assert_eq!(codex(&json!({"id": 1, "result": {}})), None);
         let models = codex(&json!({"id": 2, "result": {"data": [

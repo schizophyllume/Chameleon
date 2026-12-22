@@ -41,7 +41,7 @@ function prose(text) {
   });
 }
 
-export function words(text) {
+export function markdown(text) {
   // Odd pieces are code. The last one can still be on its way.
   return text.split(/^```[^\n]*\n?/m).flatMap((piece, at) =>
     at % 2 ? [element("pre", element("code", piece.replace(/\n$/, "")))] : prose(piece));

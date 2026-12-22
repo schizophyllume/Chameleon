@@ -175,7 +175,9 @@ mod platform {
             Ok(match self {
                 Manager::Systemd => format!(
                     "[Unit]\nDescription=Chameleon agents\n\n\
-                     [Service]\nExecStart=/bin/sh \"{script}\"\nRestart=on-failure\nRestartSec=5\n\n\
+                     [Service]\nExecStart=/bin/sh \"{script}\"\nRestart=on-failure\nRestartSec=5\n\
+                     # Leaves the programs you turned on alone. Chameleon closes its own.\n\
+                     KillMode=process\n\n\
                      [Install]\nWantedBy=default.target\n"
                 ),
                 Manager::OpenRc => {

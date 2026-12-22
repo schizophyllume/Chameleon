@@ -164,14 +164,18 @@ impl Codex {
                     server["default_tools_approval_mode"] = "approve".into();
                     servers["chameleon"] = server;
                 }
-                let mut config = json!({"mcp_servers": servers, "web_search": "disabled"});
+                let mut config = json!({"mcp_servers": servers, "web_search": "disabled",
+                    "agents.enabled": false, "skills.include_instructions": false,
+                    "include_permissions_instructions": false,
+                    "include_collaboration_mode_instructions": false});
                 for feature in TURNED_OFF {
                     config[format!("features.{feature}")] = false.into();
                 }
                 Step::send(json!({"id": START_THREAD, "method": "thread/start", "params": {
                     "cwd": self.agent.cwd, "model": self.agent.model, "ephemeral": true,
                     "sandbox": "read-only", "approvalPolicy": "never", "config": config,
-                    "developerInstructions": self.agent.instructions}}))
+                    // Instead of Codex's own, which say they're Codex and only for coding.
+                    "baseInstructions": self.agent.instructions}}))
             }
             Some(START_THREAD) => {
                 self.thread = text(&message["result"]["thread"]["id"]);

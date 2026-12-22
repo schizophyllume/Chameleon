@@ -1,7 +1,6 @@
 //! Running a command for an agent.
 
 use std::io;
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,26 +11,27 @@ const LONGEST: Duration = Duration::from_secs(600);
 /// The end of the output matters most, so that's the part that's kept.
 const MOST_OUTPUT: usize = 30_000;
 
+/// A command in the system's own shell. It and whatever it starts are a family of their own.
+pub fn command(text: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut shell = Command::new("bash");
+        shell.args(["-c", text]).process_group(0);
+        shell
+    }
+    #[cfg(windows)]
+    {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let mut shell = Command::new("powershell");
+        shell.args(["-NoProfile", "-NonInteractive", "-Command", text]).creation_flags(NO_WINDOW);
+        shell
+    }
+}
+
 /// Runs a command and returns what it printed. `stop` ends it early.
 /// Anything it started is stopped too, so nothing is left running.
-pub async fn run(command: &str, folder: &Path, stop: impl Future) -> io::Result<String> {
-    let mut shell = if cfg!(windows) {
-        let mut shell = Command::new("powershell");
-        shell.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        shell
-    } else {
-        let mut shell = Command::new("bash");
-        shell.args(["-c", command]);
-        shell
-    };
-    shell
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    shell.process_group(0);
+pub async fn run(mut shell: Command, stop: impl Future) -> io::Result<String> {
+    shell.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = shell.spawn()?;
     let family = Family::of(&child);
 
@@ -106,33 +106,75 @@ async fn collect(mut pipe: impl AsyncRead + Unpin, output: Arc<Mutex<Output>>) {
 }
 
 /// A command and everything it started. Dropping this stops them all.
-struct Family(Option<u32>);
+pub(crate) struct Family(Option<u32>);
 
 impl Family {
-    fn of(child: &Child) -> Family {
+    pub(crate) fn of(child: &Child) -> Family {
         Family(child.id())
     }
 }
 
 impl Drop for Family {
-    #[cfg(unix)]
     fn drop(&mut self) {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        if let Some(group) = self.0.and_then(|id| Pid::from_raw(id as i32)) {
-            // Fails if they've all finished, which is fine.
-            let _ = kill_process_group(group, Signal::KILL);
+        if let Some(id) = self.0 {
+            close_family(id, true);
+        }
+    }
+}
+
+pub use platform::{close, close_family, family_exists};
+
+/// Closing things fails if they've already finished, which is fine.
+#[cfg(unix)]
+mod platform {
+    use rustix::process::{Pid, Signal};
+    use rustix::process::{kill_process, kill_process_group, test_kill_process_group};
+
+    fn signal(force: bool) -> Signal {
+        if force { Signal::KILL } else { Signal::TERM }
+    }
+
+    pub fn close(id: u32, force: bool) {
+        if let Some(id) = Pid::from_raw(id as i32) {
+            let _ = kill_process(id, signal(force));
         }
     }
 
-    #[cfg(windows)]
-    fn drop(&mut self) {
-        if let Some(id) = self.0 {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &id.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    pub fn close_family(id: u32, force: bool) {
+        if let Some(id) = Pid::from_raw(id as i32) {
+            let _ = kill_process_group(id, signal(force));
         }
+    }
+
+    pub fn family_exists(id: u32) -> bool {
+        Pid::from_raw(id as i32).is_some_and(|id| test_kill_process_group(id).is_ok())
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::process::{Command, Stdio};
+
+    fn taskkill(id: u32, more: &[&str], force: bool) {
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", &id.to_string()]).args(more);
+        if force {
+            command.arg("/F");
+        }
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+
+    pub fn close(id: u32, force: bool) {
+        taskkill(id, &[], force);
+    }
+
+    pub fn close_family(id: u32, force: bool) {
+        taskkill(id, &["/T"], force);
+    }
+
+    /// Windows doesn't keep track of what a finished program started.
+    pub fn family_exists(_id: u32) -> bool {
+        false
     }
 }
 
@@ -140,6 +182,13 @@ impl Drop for Family {
 mod tests {
     use super::*;
     use std::future::{pending, ready};
+    use std::path::Path;
+
+    async fn run(text: &str, folder: &Path, stop: impl Future) -> io::Result<String> {
+        let mut shell = command(text);
+        shell.current_dir(folder);
+        super::run(shell, stop).await
+    }
 
     #[tokio::test]
     async fn shows_output_and_failure() {

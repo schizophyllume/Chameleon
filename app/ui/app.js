@@ -2,9 +2,11 @@
 import { Chat, fileName } from "./chat.js";
 import { icon } from "./icons.js";
 import { button, face, iconButton, invoke, make } from "./parts.js";
-import { loadWords, say } from "./say.js";
+import { drawPrograms } from "./programs.js";
+import { loadWords, refer, say, speakOf } from "./say.js";
 import { openSettings } from "./settings.js";
 import { clearSide, closeSetting, drawSide } from "./side.js";
+import { offerUpdates } from "./setup.js";
 import { loadTheme } from "./theme.js";
 import { openWizard } from "./wizard.js";
 
@@ -13,6 +15,10 @@ const $ = (id) => document.getElementById(id);
 /** Everyone, from the last overview. */
 let agents = [];
 let running = false;
+/** Whether the questions that are only asked once have been. */
+let set_up = false;
+/** The user's programs, or why they can't be listed. */
+let programs = { Ok: [] };
 /** The ID of whoever is on screen. */
 let current;
 /** By ID. Chats are kept while the window is open. */
@@ -20,6 +26,8 @@ const chats = new Map();
 const pictures = new Map();
 
 const chat = () => chats.get(current);
+/** Whether there's someone to talk to. */
+const isHere = (agent) => !agent.broken && (!agent.asleep || Boolean(agent.status));
 const find = (id) => agents.find((agent) => agent.id === id);
 
 // The banner, for what goes wrong
@@ -46,13 +54,14 @@ function doing(agent) {
   if (agent.broken || agent.status?.problem) return ["trouble", "Needs a look"];
   if (agent.status?.asks) return ["asking", "Has a question"];
   const state = agent.status?.state;
+  if (agent.asleep) return state === "replying" ? ["replying", "Falling asleep"] : ["sleeping", "Asleep"];
   return [state ?? "off", STATES[state] ?? "Off"];
 }
 
 async function loadPicture(id) {
   if (pictures.has(id)) return;
   pictures.set(id, null);
-  const picture = await invoke("picture", { agent: id }).catch(() => null);
+  const picture = await invoke("picture", { agent: id }).catch(problem);
   if (!picture) return;
   pictures.set(id, picture);
   draw();
@@ -82,12 +91,13 @@ function drawNavEnd() {
   };
   $("nav-end").replaceChildren(
     row("plus", say("New agent"), newAgent),
-    row("settings", "Settings", () => openSettings(wordsChanged)));
+    row("settings", "Settings", () => openSettings(settingsChanged)));
 }
 
-function wordsChanged() {
+function settingsChanged() {
   drawNavEnd();
   draw();
+  look();
 }
 
 // The open chat
@@ -166,7 +176,10 @@ function drawFiles() {
 function drawChat() {
   const agent = find(current);
   const usable = Boolean(agent) && !agent.broken;
-  $("composer").hidden = $("header-buttons").hidden = !usable;
+  $("composer").hidden = !usable || agent.asleep;
+  $("header-buttons").hidden = !usable;
+  fresh.hidden = Boolean(agent?.asleep);
+  $("sleeping").hidden = !usable || !agent.asleep || Boolean(agent.status);
   $("header-face").replaceChildren(...(agent ? [face(agent.name, pictures.get(agent.id))] : []));
   $("name").textContent = agent?.name ?? "";
   $("doing").textContent = agent ? agent.broken ?? doing(agent)[1] : "";
@@ -176,6 +189,12 @@ function drawChat() {
     return;
   }
   $("words").placeholder = `Message ${agent.name}`;
+  // They can choose these while the chat is open.
+  Object.assign(chat(), { name: agent.name, pronouns: agent.pronouns });
+  // Behind the wizard, it's about someone else.
+  if (!$("home").hidden) speakOf(agent.pronouns);
+  attach.title = refer("Give them a file");
+  attach.setAttribute("aria-label", attach.title);
   chat().open(pictures.get(agent.id));
   drawSide(agent, chat().usage, async () => {
     await look();
@@ -186,10 +205,20 @@ function drawChat() {
 
 function draw() {
   drawAgents();
+  drawPrograms(programs, running, look, problem, () => openSettings(settingsChanged, "Programs"));
   drawChat();
   drawFiles();
   drawComposer();
 }
+
+const wakeButton = button("main", async () => {
+  wakeButton.disabled = true;
+  await invoke("change", { agent: current, setting: { set: "asleep", to: false } }).catch(problem);
+  await look();
+  wakeButton.disabled = false;
+  $("words").focus();
+}, icon("wake"), "Wake up");
+$("sleeping").append(wakeButton);
 
 async function choose(id) {
   if (chat()) chat().draft = $("words").value;
@@ -201,9 +230,27 @@ async function choose(id) {
   draw();
   grow();
   chat().toEnd();
-  if (running && !agent.broken) await chat().connect();
+  if (running && isHere(agent)) await chat().connect();
   $("words").focus();
 }
+
+/** Shows someone and says something to them. */
+async function tell(id, text) {
+  await choose(id);
+  if (text) await chat().send(text, []);
+}
+addEventListener("open-agent", async ({ detail: { id, say } }) => {
+  await look();
+  await tell(id, say);
+});
+
+addEventListener("agent-deleted", async ({ detail: id }) => {
+  // Someone new can have the same name.
+  chats.delete(id);
+  pictures.delete(id);
+  await look();
+  if (!agents.length) newAgent();
+});
 
 function showSide(shown) {
   $("side").hidden = !shown;
@@ -219,13 +266,13 @@ showSide(!small.matches);
 function newAgent() {
   $("home").hidden = true;
   openWizard({
-    first: !agents.length,
-    user: agents.find((agent) => agent.user)?.user,
-    async made(id) {
+    first: !set_up,
+    async made({ agent, helpers }) {
       $("home").hidden = false;
       drawNavEnd();
       await look();
-      await choose(id);
+      for (const { id, say } of helpers) await tell(id, say);
+      await choose(helpers[0]?.id ?? agent);
     },
     cancel() {
       $("home").hidden = false;
@@ -243,25 +290,47 @@ async function start() {
   } catch (error) {
     problem(error);
   }
-  await look();
+  await refresh();
+}
+
+let opened = false;
+/** Looks, and the first time that works, shows someone or helps make them. */
+async function refresh() {
+  if (!(await look()) || opened) return;
+  opened = true;
+  if (!agents.length) return newAgent();
+  $("home").hidden = false;
+  await choose(agents[0].id);
 }
 
 let seen;
+/** Whether it could find out who's here. */
 async function look() {
   try {
     const overview = await invoke("overview");
     const was = running;
-    ({ running, agents } = overview);
+    ({ running, set_up, agents, programs } = overview);
+    // Whoever's asleep goes last.
+    agents.sort((a, b) => a.asleep - b.asleep);
     if (running && !was) $("banner").hidden = true;
     if (!running && was) problem("Chameleon stopped, so nobody can answer.");
-    if (current && !find(current)) current = undefined;
+    if (current && !find(current)) {
+      // A helper that's done, most likely.
+      chats.delete(current);
+      current = undefined;
+      if (agents.length) await choose(agents[0].id);
+    }
     // Only when something changed, so selecting text and screen readers aren't disturbed.
     const now = JSON.stringify(overview);
     if (now !== seen) draw();
     seen = now;
-    if (running && current && !find(current).broken) await chat().connect();
+    if (running && current && isHere(find(current))) await chat().connect();
+    // In the wizard, the model page offers it.
+    if (!$("home").hidden) offerUpdates($("updates"), agents.map((agent) => agent.kind));
+    return true;
   } catch (error) {
     problem(error);
+    return false;
   }
 }
 
@@ -269,9 +338,5 @@ const wrongTheme = await loadTheme();
 const wrongWords = await loadWords().then(() => undefined, String);
 drawNavEnd();
 await start();
-if (agents.length) {
-  $("home").hidden = false;
-  await choose(agents[0].id);
-} else newAgent();
 if (wrongTheme ?? wrongWords) problem(wrongTheme ?? wrongWords);
-setInterval(look, 1500);
+setInterval(refresh, 1500);

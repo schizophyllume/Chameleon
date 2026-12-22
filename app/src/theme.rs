@@ -12,6 +12,9 @@ pub struct Theme {
     pub text: String,
     pub muted: String,
     pub accent: String,
+    /// The Yes and No buttons on a question. An empty `yes` is the accent.
+    pub yes: String,
+    pub no: String,
     /// How round corners are, in pixels. 0 is square.
     pub corners: u8,
     /// Any font on this computer. Empty is the system's own.
@@ -28,6 +31,8 @@ impl Default for Theme {
             text: "#e8eee6".into(),
             muted: "#94a69b".into(),
             accent: "#a9d46f".into(),
+            yes: String::new(),
+            no: "#c93636".into(),
             corners: 14,
             font: String::new(),
             code_font: String::new(),

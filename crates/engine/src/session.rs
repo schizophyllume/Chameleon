@@ -24,12 +24,13 @@ pub struct Session {
 impl Session {
     pub async fn start(launch: Launch, mut protocol: Box<dyn Protocol>) -> io::Result<Self> {
         // `which` also finds the .cmd files npm makes on Windows.
-        let program = which::which(&launch.program).map_err(|_| {
+        let program = crate::find(&launch.program).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{} isn't installed", launch.program))
         })?;
         let mut command = Command::new(program);
         command
             .args(&launch.args)
+            .env("PATH", crate::path())
             .envs(launch.env)
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())

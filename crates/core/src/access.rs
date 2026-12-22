@@ -7,33 +7,99 @@ use std::{fs, io};
 
 const MOST_LINES: usize = 2000;
 const MOST_BYTES: usize = 100_000;
+pub const IMAGE: &str = "docker.io/library/debian:stable";
 
-/// `[access]` in `profile.toml`. By default an agent can't touch anything.
+/// What holds an agent to their folders.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reach {
+    /// Their commands run in a Podman or Docker container with only their folders in it.
+    Container,
+    /// Nothing: they can use whatever the user can.
+    Everything,
+    /// The file tools check, but a command can go anywhere. They're only told not to.
+    #[default]
+    Trust,
+}
+
+/// When to ask the user before a change or command.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Ask {
+    Never,
+    /// A model reads each one first, and the user is asked if it isn't sure it's safe.
+    Risky,
+    Always,
+}
+
+impl<'de> Deserialize<'de> for Ask {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Ask, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            /// How it was before there was a middle.
+            Old(bool),
+            Named(String),
+        }
+        match Written::deserialize(from)? {
+            Written::Old(false) => Ok(Ask::Never),
+            Written::Old(true) => Ok(Ask::Always),
+            Written::Named(name) => match name.as_str() {
+                "never" => Ok(Ask::Never),
+                "risky" => Ok(Ask::Risky),
+                "always" => Ok(Ask::Always),
+                _ => Err(serde::de::Error::custom("`ask` can be never, risky or always")),
+            },
+        }
+    }
+}
+
+/// `[access]` in `profile.toml`. Anything left out of the file isn't allowed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Access {
+    pub reach: Reach,
+    /// What the container is made from. None is [`IMAGE`].
+    pub image: Option<String>,
     /// Folders they can use. Relative paths start in the first one.
     pub folders: Vec<PathBuf>,
-    /// Whether they can run commands. A command can reach everything the user can.
+    /// Whether they can run commands.
     pub shell: bool,
-    /// Whether to ask the user before each change or command.
-    pub ask: bool,
+    pub ask: Ask,
 }
 
 impl Default for Access {
     fn default() -> Self {
-        Access { folders: vec![], shell: false, ask: true }
+        Access { reach: Reach::Trust, image: None, folders: vec![], shell: false, ask: Ask::Always }
     }
 }
 
 impl Access {
     pub fn any(&self) -> bool {
-        self.shell || !self.folders.is_empty()
+        self.shell || self.files()
+    }
+
+    /// Whether they have the file tools.
+    pub fn files(&self) -> bool {
+        self.reach == Reach::Everything || !self.folders.is_empty()
+    }
+
+    pub fn image(&self) -> &str {
+        self.image.as_deref().unwrap_or(IMAGE)
+    }
+
+    /// Where relative paths and commands start.
+    pub fn start(&self) -> Option<PathBuf> {
+        self.folders.first().cloned().or_else(std::env::home_dir)
     }
 
     /// The real path of a file the agent named. An error if it's outside their folders,
     /// even through a link.
     fn find(&self, path: &str) -> io::Result<PathBuf> {
+        if self.reach == Reach::Everything {
+            let start = self.start().ok_or_else(|| invalid("can't find the home folder"))?;
+            return real_path(&start.join(path));
+        }
         let Some(first) = self.folders.first() else {
             return Err(invalid("you can't use any folders"));
         };
@@ -92,6 +158,7 @@ impl Access {
         let what = if path.exists() { "replace" } else { "create" };
         Ok(Change {
             summary: format!("{what} {}\n{}", path.display(), preview(contents, "+ ")),
+            whole: format!("{what} {}\n{contents}", path.display()),
             before: read_if_there(&path)?,
             path,
             contents: contents.into(),
@@ -111,6 +178,7 @@ impl Access {
                     preview(old, "- "),
                     preview(new, "+ ")
                 ),
+                whole: format!("edit {}\nfrom:\n{old}\nto:\n{new}", path.display()),
                 contents: before.replacen(old, new, 1),
                 before: Some(before.into_bytes()),
                 path,
@@ -125,6 +193,8 @@ impl Access {
 pub struct Change {
     /// What to show the user.
     pub summary: String,
+    /// The same, however long it is.
+    pub whole: String,
     path: PathBuf,
     before: Option<Vec<u8>>,
     contents: String,
@@ -184,6 +254,21 @@ mod tests {
         fs::create_dir(folder.join("mine")).unwrap();
         fs::write(folder.join("private.txt"), "secret").unwrap();
         Access { folders: vec![folder.join("mine")], ..Access::default() }
+    }
+
+    #[test]
+    fn reaches_everything_only_when_allowed() {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("other.txt"), "hi\n").unwrap();
+        let other = folder.path().join("other.txt").display().to_string();
+        let mut access = access(folder.path());
+        for reach in [Reach::Container, Reach::Trust] {
+            access.reach = reach;
+            assert!(access.read(&other, 1).is_err());
+        }
+        access.reach = Reach::Everything;
+        assert_eq!(access.read(&other, 1).unwrap(), "hi\n");
+        assert_eq!(access.read("../other.txt", 1).unwrap(), "hi\n");
     }
 
     #[test]

@@ -8,9 +8,12 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
+  <div id="banner" role="alert" hidden></div>
+  <div id="updates" role="status"></div>
   <div id="home" hidden>
     <nav aria-label="Everyone here">
       <div id="agents"></div>
+      <div id="programs"></div>
       <div id="nav-end"></div>
     </nav>
     <main>
@@ -22,8 +25,8 @@
         </div>
         <span id="header-buttons"></span>
       </header>
-      <div id="banner" role="alert" hidden></div>
       <div id="log"></div>
+      <div id="sleeping" hidden></div>
       <form id="composer">
         <ul id="files"></ul>
         <textarea id="words" rows="1" aria-label="Your message"></textarea>
@@ -33,5 +36,6 @@
   </div>
   <div id="wizard" hidden></div>
   <dialog id="settings" aria-label="Settings"></dialog>
+  <dialog id="sure"></dialog>
 </body>
 </html>

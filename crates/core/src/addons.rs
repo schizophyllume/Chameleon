@@ -1,0 +1,172 @@
+//! Add-ons, in `~/chameleon/addons/<addon>/`. docs/addons.md says how to make one.
+
+use crate::files::{self, invalid};
+use crate::profile::Home;
+use crate::skills::Skill;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+/// `addon.toml`. The commands run in the add-on's folder, as the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct About {
+    pub name: String,
+    pub about: String,
+    /// What it can wake an agent for, such as `discord.mention`.
+    #[serde(default)]
+    pub events: Vec<String>,
+    /// Keeps running, prints events and reads replies.
+    pub connector: Option<String>,
+    /// An MCP server.
+    pub tools: Option<String>,
+    /// Runs before each new chat. What it prints is part of what the agent is told.
+    pub start: Option<String>,
+    /// Runs after each reply, and reads it.
+    pub after: Option<String>,
+    /// Whether it's their memory, in place of the built-in one.
+    #[serde(default)]
+    pub replaces_memory: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Addon {
+    pub id: String,
+    pub folder: PathBuf,
+    #[serde(flatten)]
+    pub about: About,
+}
+
+impl Addon {
+    pub fn load(folder: PathBuf) -> io::Result<Addon> {
+        let path = folder.join("addon.toml");
+        let explain = |error: String| invalid(format!("{}: {error}", path.display()));
+        let text = fs::read_to_string(&path).map_err(|error| explain(error.to_string()))?;
+        let about: About = toml::from_str(&text).map_err(|error| explain(error.to_string()))?;
+        if about.name.trim().is_empty() {
+            return Err(explain("it needs a name".into()));
+        }
+        let id = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Addon { id, folder, about })
+    }
+
+    pub fn skills(&self) -> io::Result<Vec<Skill>> {
+        Skill::all(&self.folder.join("skills"))
+    }
+
+    /// The commands it runs, for the user to see before they turn it on.
+    pub fn commands(&self) -> Vec<&str> {
+        let About { connector, tools, start, after, .. } = &self.about;
+        [connector, tools, start, after].into_iter().flatten().map(String::as_str).collect()
+    }
+}
+
+/// Something the user added from a folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Added {
+    Addon { id: String },
+    Skill { id: String },
+}
+
+impl Home {
+    pub fn addons_folder(&self) -> PathBuf {
+        self.path().join("addons")
+    }
+
+    pub fn skills_folder(&self) -> PathBuf {
+        self.path().join("skills")
+    }
+
+    pub fn addon(&self, id: &str) -> io::Result<Addon> {
+        Addon::load(files::child(&self.addons_folder(), id)?)
+    }
+
+    /// Every add-on, and why any of them can't be read.
+    pub fn addons(&self) -> io::Result<Vec<(String, io::Result<Addon>)>> {
+        let names = files::list(&self.addons_folder())?.into_iter();
+        let folders =
+            names.filter(|name| self.addons_folder().join(name).join("addon.toml").is_file());
+        Ok(folders.map(|id| (id.clone(), self.addon(&id))).collect())
+    }
+
+    pub fn skills(&self) -> io::Result<Vec<Skill>> {
+        Skill::all(&self.skills_folder())
+    }
+
+    /// Copies in an add-on, a skill, or a folder of skills. Nothing is turned on.
+    pub fn add(&self, from: &Path) -> io::Result<Vec<Added>> {
+        let copy = |from: &Path, into: PathBuf| {
+            let id = files::slug(&from.file_name().unwrap_or_default().to_string_lossy());
+            let to = files::child(&into, &id)?;
+            if to.exists() {
+                return Err(invalid(format!("there's already one in {}", to.display())));
+            }
+            fs::create_dir_all(&into)?;
+            let copied = copy_folder(from, &to);
+            if copied.is_err() {
+                let _ = fs::remove_dir_all(&to);
+            }
+            copied.map(|()| id)
+        };
+        if from.join("addon.toml").is_file() {
+            Addon::load(from.into())?;
+            return Ok(vec![Added::Addon { id: copy(from, self.addons_folder())? }]);
+        }
+        let skills = match from.join("SKILL.md").is_file() {
+            true => vec![Skill::load(from.into())?],
+            false => Skill::all(from)?,
+        };
+        if skills.is_empty() {
+            return Err(invalid("there's no addon.toml or SKILL.md in that folder"));
+        }
+        let add =
+            |skill: Skill| Ok(Added::Skill { id: copy(&skill.folder, self.skills_folder())? });
+        skills.into_iter().map(add).collect()
+    }
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        // Links could point anywhere, and history is only for the people who made it.
+        if kind.is_dir() && entry.file_name() != ".git" {
+            copy_folder(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_an_addon_or_skills() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("home"));
+        assert!(home.addons().unwrap().is_empty());
+        let bell = folder.path().join("Door Bell");
+        fs::create_dir_all(bell.join("skills/answer")).unwrap();
+        fs::write(bell.join("skills/answer/SKILL.md"), "---\ndescription: a\n---\n").unwrap();
+        assert!(home.add(&folder.path().join("none")).is_err());
+        fs::write(bell.join("addon.toml"), "name = \"Bell\"\nabout = \"\"\nconector = \"x\"")
+            .unwrap();
+        assert!(home.add(&bell).is_err(), "a typo is an error");
+        let good = "name = \"Bell\"\nabout = \"\"\nconnector = \"x\"\nevents = [\"bell.rang\"]";
+        fs::write(bell.join("addon.toml"), good).unwrap();
+        assert_eq!(home.add(&bell).unwrap(), [Added::Addon { id: "door-bell".into() }]);
+        assert!(home.add(&bell).is_err(), "never replaces one");
+        let addon = home.addon("door-bell").unwrap();
+        assert_eq!((addon.commands(), addon.skills().unwrap().len()), (vec!["x"], 1));
+        assert!(home.addon("../profiles").is_err());
+        let added = home.add(&bell.join("skills")).unwrap();
+        assert_eq!(added, [Added::Skill { id: "answer".into() }]);
+        assert_eq!(home.skills().unwrap()[0].about, "a");
+    }
+}

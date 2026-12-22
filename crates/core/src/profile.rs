@@ -1,10 +1,23 @@
 //! Agent profiles: `~/chameleon/profiles/<agent>/`.
 
+use crate::access::{Access, Ask, Reach};
+use crate::addons::Addon;
+use crate::config::Config;
 use crate::files::{self, invalid};
-use crate::{access::Access, heartbeat::Heartbeat, instructions, keepsakes::Keepsakes};
-use crate::{memory::Memory, secrets, transcript::Transcript};
+use crate::helpers::Helps;
+use crate::instructions::{self, CHANGEABLE, Changes};
+use crate::missed::Missed;
+use crate::skills::Skill;
+use crate::wake::Rule;
+use crate::{heartbeat::Heartbeat, keepsakes::Keepsakes};
+use crate::{
+    memory::Memory,
+    secrets,
+    transcript::{Records, Transcript},
+};
 use chameleon_engine::{Agent, Engine, ToolServer, pi::Source};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -46,6 +59,11 @@ impl Home {
         self.0.join("profiles")
     }
 
+    /// Whether the questions that are only asked once have been.
+    pub fn is_set_up(&self) -> bool {
+        self.0.join("config.toml").exists()
+    }
+
     /// The folder names of every agent.
     pub fn agents(&self) -> io::Result<Vec<String>> {
         files::list(&self.profiles())
@@ -55,13 +73,19 @@ impl Home {
     pub fn open(&self, name: &str) -> io::Result<Profile> {
         let id = files::slug(name);
         let folder = self.profiles().join(&id);
-        if id.is_empty() || !folder.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("there's no agent called {name}"),
-            ));
+        if !id.is_empty() && folder.is_dir() {
+            return Profile::load(folder);
         }
-        Profile::load(folder)
+        self.named(&id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("there's no agent called {name}"))
+        })
+    }
+
+    /// Someone whose folder still has another name, because they chose theirs later.
+    fn named(&self, id: &str) -> Option<Profile> {
+        let all = self.agents().unwrap_or_default().into_iter();
+        let mut all = all.filter_map(|agent| Profile::load(self.profiles().join(agent)).ok());
+        all.find(|profile| !id.is_empty() && files::slug(&profile.settings.name) == id)
     }
 
     /// Checks a name before the rest of setup.
@@ -73,11 +97,25 @@ impl Home {
         if self.profiles().join(&id).exists() {
             return Err(invalid(format!("there's already an agent in the folder \"{id}\"")));
         }
+        if let Some(other) = self.named(&id) {
+            return Err(invalid(format!("there's already someone called {}", other.settings.name)));
+        }
         Ok(())
     }
 
+    /// What to call someone until they choose a name.
+    fn unnamed(&self) -> io::Result<String> {
+        let name = Config::load(self)?.words.apply("New agent");
+        let taken = |name: &String| self.check_name(name).is_err();
+        let mut next = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} {n}")));
+        Ok(next.find(|name| !taken(name)).unwrap_or(name))
+    }
+
     /// Makes a new agent. Nothing is left behind if it fails.
-    pub fn create(&self, new: NewAgent) -> io::Result<Profile> {
+    pub fn create(&self, mut new: NewAgent) -> io::Result<Profile> {
+        if new.settings.up_to_them.contains(&Own::Name) {
+            new.settings.name = self.unnamed()?;
+        }
         self.check_name(&new.settings.name)?;
         let id = files::slug(&new.settings.name);
         self.prepare()?;
@@ -94,6 +132,28 @@ impl Home {
             let _ = fs::remove_dir_all(&building);
         }
         result
+    }
+}
+
+impl Home {
+    /// Deletes an agent for good. They have to be stopped first.
+    pub fn delete(&self, agent: &Profile) -> io::Result<()> {
+        // Moved first, so nobody finds half an agent if this fails.
+        let gone = self.profiles().join(format!(".gone-{}", agent.id()));
+        remove(&gone)?;
+        fs::rename(&agent.folder, &gone)?;
+        // Someone new with the same name shouldn't get what was waiting for this one.
+        remove(&self.run().join(agent.id()))?;
+        remove(&gone)
+    }
+}
+
+fn remove(folder: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(folder) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(io::Error::new(error.kind(), format!("{}: {error}", folder.display())))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -114,18 +174,51 @@ fn keep_private(_folder: &Path) -> io::Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub name: String,
-    /// What they call the person they talk to.
-    pub user: Option<String>,
+    /// Such as `she/her`. Without any, they're "they".
+    pub pronouns: Option<String>,
+    /// Put to sleep by the user: nothing reaches them, and all of it is kept.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub asleep: bool,
+    /// What the user leaves for them to choose. Each goes from here once it's chosen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub up_to_them: Vec<Own>,
     pub memory: MemoryStyle,
+    /// Whether a copy of them reads each chat over and saves what they missed.
+    #[serde(default)]
+    pub background_review: bool,
+    /// Whether they can change their own personality and pronouns.
+    #[serde(default = "yes")]
+    pub can_edit_self: bool,
+    /// Whether each message says when it was sent.
+    #[serde(default)]
+    pub tell_time: bool,
+    /// The full record of every chat.
     pub transcripts: bool,
+    /// Keeps the record from the agent, so only the user sees it.
+    #[serde(default)]
+    pub private_transcripts: bool,
     pub keepsakes: bool,
     /// How long the model's provider remembers what's already been said.
     #[serde(default)]
     pub cache: Cache,
+    /// Add-ons that are on for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons: Vec<String>,
+    /// Skills they can read, besides the ones their add-ons bring.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    /// What happens to things that don't wake them.
+    #[serde(default)]
+    pub missed: Missed,
     pub engine: EngineSettings,
     #[serde(default)]
     pub access: Access,
     pub heartbeat: Option<Heartbeat>,
+    /// What wakes them, besides the user and their heartbeat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake: Vec<Rule>,
+    /// Set if they're a helper that Chameleon made.
+    pub helps: Option<Helps>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -135,6 +228,21 @@ pub enum Cache {
     #[default]
     #[serde(rename = "1h")]
     Long,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Own {
+    Name,
+    Pronouns,
+}
+
+fn is_no(on: &bool) -> bool {
+    !on
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A change to one setting of an agent that already exists.
@@ -147,10 +255,24 @@ pub enum Setting {
     /// None is the engine's default.
     Model(Option<String>),
     Access(Access),
-    /// What they call the user.
-    User(Option<String>),
     /// Who they are, in `SOUL.md`.
     Soul(String),
+    PrivateTranscripts(bool),
+    Addons(Vec<String>),
+    Skills(Vec<String>),
+    Wake(Vec<Rule>),
+    Missed(Missed),
+    BackgroundReview(bool),
+    CanEditSelf(bool),
+    Asleep(bool),
+    /// Their folder keeps the name it had.
+    Name(String),
+    /// None is "they".
+    Pronouns(Option<String>),
+    UpToThem(Vec<Own>),
+    TellTime(bool),
+    /// Their own words for a part of what they're told. None goes back to Chameleon's.
+    Prompt(String, Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -268,6 +390,8 @@ pub struct NewAgent {
     pub settings: Settings,
     /// Who they are, for `SOUL.md`. Can be empty.
     pub soul: String,
+    /// The user's own words for parts of what they're told.
+    pub prompt: Changes,
     pub picture: Option<PathBuf>,
 }
 
@@ -277,6 +401,14 @@ impl NewAgent {
         let settings = toml::to_string(&self.settings).map_err(io::Error::other)?;
         fs::write(folder.join("profile.toml"), settings)?;
         fs::write(folder.join("SOUL.md"), format!("{}\n", self.soul.trim()))?;
+        if !self.prompt.is_empty() {
+            fs::create_dir(folder.join("prompt"))?;
+        }
+        for (part, text) in &self.prompt {
+            let part = CHANGEABLE.iter().find(|one| *one == part);
+            let part = part.ok_or_else(|| invalid("that part can't be changed"))?;
+            fs::write(folder.join(format!("prompt/{part}.md")), format!("{}\n", text.trim()))?;
+        }
         if let Some(picture) = &self.picture {
             fs::copy(picture, folder.join(format!("picture.{}", picture_type(picture)?)))?;
         }
@@ -295,6 +427,19 @@ impl NewAgent {
         }
         Ok(())
     }
+}
+
+/// Writes `up_to_them`, or takes it out if there's nothing left.
+fn leave(file: &mut toml_edit::DocumentMut, own: Vec<Own>) {
+    if own.is_empty() {
+        file.remove("up_to_them");
+        return;
+    }
+    let names = own.iter().map(|own| match own {
+        Own::Name => "name",
+        Own::Pronouns => "pronouns",
+    });
+    file["up_to_them"] = toml_edit::value(toml_edit::Array::from_iter(names));
 }
 
 /// The kind of picture a file is, from its name. Only kinds the window can show.
@@ -334,9 +479,16 @@ impl Profile {
             Setting::Heartbeat(None) => {
                 file.remove("heartbeat");
             }
-            Setting::Heartbeat(Some(Heartbeat { every, message })) => {
+            Setting::Heartbeat(Some(Heartbeat {
+                every,
+                message,
+                can_rewrite,
+                can_choose_next,
+            })) => {
                 file["heartbeat"]["every"] = toml_edit::value(String::from(every));
                 file["heartbeat"]["message"] = toml_edit::value(message);
+                file["heartbeat"]["can_rewrite"] = toml_edit::value(can_rewrite);
+                file["heartbeat"]["can_choose_next"] = toml_edit::value(can_choose_next);
                 // Otherwise a new one is written on a single line.
                 if let Some(inline) = file["heartbeat"].as_inline_table() {
                     file["heartbeat"] = toml_edit::Item::Table(inline.clone().into_table());
@@ -348,15 +500,70 @@ impl Profile {
                     Cache::Long => "1h",
                 });
             }
-            Setting::Access(Access { folders, shell, ask }) => {
+            Setting::Access(Access { reach, image, folders, shell, ask }) => {
+                file["access"]["reach"] = toml_edit::value(match reach {
+                    Reach::Container => "container",
+                    Reach::Everything => "everything",
+                    Reach::Trust => "trust",
+                });
+                match image {
+                    Some(image) => file["access"]["image"] = toml_edit::value(image),
+                    None => {
+                        file["access"].as_table_like_mut().map(|access| access.remove("image"));
+                    }
+                }
                 let folders = folders.iter().map(|folder| folder.display().to_string());
                 file["access"]["folders"] = toml_edit::value(toml_edit::Array::from_iter(folders));
                 file["access"]["shell"] = toml_edit::value(shell);
-                file["access"]["ask"] = toml_edit::value(ask);
+                file["access"]["ask"] = toml_edit::value(match ask {
+                    Ask::Never => "never",
+                    Ask::Risky => "risky",
+                    Ask::Always => "always",
+                });
             }
-            Setting::User(Some(user)) => file["user"] = toml_edit::value(user),
-            Setting::User(None) => {
-                file.remove("user");
+            Setting::PrivateTranscripts(private) => {
+                file["private_transcripts"] = toml_edit::value(private);
+            }
+            Setting::Addons(addons) => {
+                file["addons"] = toml_edit::value(toml_edit::Array::from_iter(addons));
+            }
+            Setting::Skills(skills) => {
+                file["skills"] = toml_edit::value(toml_edit::Array::from_iter(skills));
+            }
+            Setting::BackgroundReview(on) => file["background_review"] = toml_edit::value(on),
+            Setting::CanEditSelf(can) => file["can_edit_self"] = toml_edit::value(can),
+            Setting::Asleep(true) => file["asleep"] = toml_edit::value(true),
+            Setting::Asleep(false) => drop(file.remove("asleep")),
+            Setting::TellTime(on) => file["tell_time"] = toml_edit::value(on),
+            Setting::Name(name) => {
+                self.home().check_name(&name)?;
+                file["name"] = toml_edit::value(name.trim());
+                leave(&mut file, self.up_to_them_without(Own::Name));
+            }
+            Setting::Pronouns(pronouns) => {
+                match pronouns {
+                    Some(pronouns) => file["pronouns"] = toml_edit::value(pronouns),
+                    None => drop(file.remove("pronouns")),
+                }
+                leave(&mut file, self.up_to_them_without(Own::Pronouns));
+            }
+            Setting::UpToThem(own) => leave(&mut file, own),
+            Setting::Prompt(part, text) => return self.change_prompt(&part, text.as_deref()),
+            Setting::Missed(missed) => {
+                file["missed"] = toml_edit::value(match missed {
+                    Missed::Keep => "keep",
+                    Missed::Drop => "drop",
+                });
+            }
+            Setting::Wake(rules) => {
+                file.remove("wake");
+                if !rules.is_empty() {
+                    let rules = BTreeMap::from([("wake", rules)]);
+                    let rules = toml::to_string(&rules).map_err(io::Error::other)?;
+                    let mut rules: toml_edit::DocumentMut =
+                        rules.parse().map_err(io::Error::other)?;
+                    file.insert("wake", rules.remove("wake").unwrap_or_default());
+                }
             }
             Setting::Soul(soul) => {
                 return files::write(&self.folder.join("SOUL.md"), &format!("{}\n", soul.trim()));
@@ -372,6 +579,50 @@ impl Profile {
         files::write(&path, &text)
     }
 
+    fn up_to_them_without(&self, chosen: Own) -> Vec<Own> {
+        self.settings.up_to_them.iter().copied().filter(|own| *own != chosen).collect()
+    }
+
+    pub fn can_choose(&self, own: Own) -> bool {
+        self.settings.up_to_them.contains(&own)
+    }
+
+    /// What the user put in place of Chameleon's words. Empty leaves that part out.
+    pub fn prompt_changes(&self) -> io::Result<Changes> {
+        let folder = self.folder.join("prompt");
+        let mut changes = Changes::new();
+        for part in CHANGEABLE {
+            match fs::read_to_string(folder.join(format!("{part}.md"))) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                text => drop(changes.insert(part.into(), text?)),
+            }
+        }
+        Ok(changes)
+    }
+
+    fn change_prompt(&self, part: &str, text: Option<&str>) -> io::Result<()> {
+        if !CHANGEABLE.contains(&part) {
+            return Err(invalid(format!("{part} can't be changed")));
+        }
+        let folder = self.folder.join("prompt");
+        let file = folder.join(format!("{part}.md"));
+        match text {
+            Some(text) => {
+                fs::create_dir_all(&folder)?;
+                files::write(&file, &format!("{}\n", text.trim()))
+            }
+            None => match fs::remove_file(file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Whether background review can run: it reads the record and saves to the built-in memory.
+    pub fn is_reviewed(&self) -> bool {
+        self.settings.background_review && self.settings.transcripts && self.memory().is_some()
+    }
+
     pub fn soul(&self) -> io::Result<String> {
         files::read(&self.folder.join("SOUL.md"))
     }
@@ -383,7 +634,42 @@ impl Profile {
         }))
     }
 
+    /// The add-ons that are on for them.
+    pub fn addons(&self) -> io::Result<Vec<Addon>> {
+        let home = self.home();
+        self.settings.addons.iter().map(|id| home.addon(id)).collect()
+    }
+
+    fn home(&self) -> Home {
+        let home = self.folder.parent().and_then(Path::parent);
+        Home::at(home.unwrap_or(&self.folder))
+    }
+
+    /// Where an add-on keeps what it knows about this agent.
+    pub fn addon_data(&self, addon: &Addon) -> PathBuf {
+        self.folder.join("addons").join(&addon.id)
+    }
+
+    /// Every skill they can read. Their own come first if two share a name.
+    pub fn skills(&self) -> io::Result<Vec<Skill>> {
+        let folder = self.home().skills_folder();
+        let own = self.settings.skills.iter().map(|id| Skill::load(files::child(&folder, id)?));
+        let mut skills = own.collect::<io::Result<Vec<_>>>()?;
+        for addon in self.addons()? {
+            for skill in addon.skills()? {
+                if skills.iter().all(|known| known.id != skill.id) {
+                    skills.push(skill);
+                }
+            }
+        }
+        Ok(skills)
+    }
+
+    /// The built-in memory, unless an add-on takes its place.
     pub fn memory(&self) -> Option<Memory> {
+        if self.addons().is_ok_and(|all| all.iter().any(|addon| addon.about.replaces_memory)) {
+            return None;
+        }
         let archive = match self.settings.memory {
             MemoryStyle::None => return None,
             MemoryStyle::File => false,
@@ -396,6 +682,23 @@ impl Profile {
         self.settings.keepsakes.then(|| Keepsakes::new(self.folder.join("keepsakes")))
     }
 
+    /// Their records, if they have any and can look at them.
+    pub fn records(&self) -> Option<Records> {
+        let visible = self.settings.transcripts && !self.settings.private_transcripts;
+        visible.then(|| Records::new(self.folder.join("transcripts")))
+    }
+
+    /// Everything that happened without waking them, a record for each day.
+    pub fn missed(&self) -> Records {
+        Records::new(self.folder.join("missed"))
+    }
+
+    /// Whether anything but the user and their heartbeat could reach them.
+    pub fn hears_things(&self) -> bool {
+        let addons = self.addons().unwrap_or_default();
+        !self.settings.wake.is_empty() || addons.iter().any(|addon| !addon.about.events.is_empty())
+    }
+
     /// The profile's folder name.
     pub fn id(&self) -> String {
         self.folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
@@ -403,11 +706,43 @@ impl Profile {
 
     pub fn has_tools(&self) -> bool {
         let settings = &self.settings;
-        settings.memory != MemoryStyle::None || settings.keepsakes || settings.access.any()
+        settings.memory != MemoryStyle::None
+            || settings.keepsakes
+            || settings.access.any()
+            || settings.can_edit_self
+            || !settings.up_to_them.is_empty()
+            || !settings.addons.is_empty()
+            || !settings.skills.is_empty()
+            || settings.heartbeat.as_ref().is_some_and(|h| h.can_rewrite || h.can_choose_next)
+            || self.hears_things()
+            || self.records().is_some()
+            || settings.helps.is_some()
     }
 
-    /// Gets ready for a new chat. `tools` gives the agent its tools.
-    pub fn open_chat(&self, home: &Home, tools: ToolServer) -> io::Result<Chat> {
+    /// An engine for a job beside the chat, such as background review, in a folder of its own.
+    pub fn engine_for(
+        &self,
+        home: &Home,
+        job: &str,
+        instructions: String,
+        tools: Option<ToolServer>,
+    ) -> io::Result<(Engine, Agent)> {
+        let scratch = home.run().join(self.id()).join(job);
+        let cwd = scratch.join("work");
+        fs::create_dir_all(&cwd)?;
+        let model = self.settings.engine.model().cloned();
+        let agent = Agent { instructions, model, tools, long_cache: false, cwd, scratch };
+        Ok((self.settings.engine.engine()?, agent))
+    }
+
+    /// Gets ready for a new chat. `tools` gives the agent their tools, and `told` is what their
+    /// add-ons have to say, by name.
+    pub fn open_chat(
+        &self,
+        home: &Home,
+        tools: ToolServer,
+        told: &[(String, String)],
+    ) -> io::Result<Chat> {
         let run = home.run().join(self.id());
         let received = run.join("received");
         if received.exists() {
@@ -416,8 +751,9 @@ impl Profile {
         fs::create_dir_all(&received)?;
         let cwd = run.join("work");
         fs::create_dir_all(&cwd)?;
+        let you = Config::load(home)?.you;
         let agent = Agent {
-            instructions: instructions::write(self)?,
+            instructions: instructions::write(self, &you, told)?,
             model: self.settings.engine.model().cloned(),
             tools: self.has_tools().then_some(tools),
             long_cache: self.settings.cache == Cache::Long,
@@ -428,7 +764,8 @@ impl Profile {
             true => Some(Transcript::create(&self.folder.join("transcripts"))?),
             false => None,
         };
-        Ok(Chat { engine: self.settings.engine.engine()?, agent, received, transcript })
+        let engine = self.settings.engine.engine()?;
+        Ok(Chat { engine, agent, user: you.name, received, transcript })
     }
 }
 
@@ -436,6 +773,8 @@ impl Profile {
 pub struct Chat {
     pub engine: Engine,
     pub agent: Agent,
+    /// The user's name.
+    pub user: Option<String>,
     /// Files the user gives the agent. Cleared at the start of every chat.
     pub received: PathBuf,
     pub transcript: Option<Transcript>,
@@ -466,22 +805,34 @@ pub(crate) mod tests {
         NewAgent {
             settings: Settings {
                 name: name.into(),
-                user: Some("Robin".into()),
                 memory: MemoryStyle::Archive,
                 transcripts: true,
+                private_transcripts: false,
                 keepsakes: true,
                 cache: Cache::Long,
+                addons: vec![],
+                skills: vec![],
+                missed: Missed::Keep,
+                pronouns: Some("she/her".into()),
+                asleep: false,
+                up_to_them: vec![],
+                tell_time: false,
+                background_review: false,
+                can_edit_self: true,
                 engine: EngineSettings::Claude { model: None },
                 access: Access::default(),
                 heartbeat: None,
+                wake: vec![],
+                helps: None,
             },
             soul: "A quiet moth.".into(),
+            prompt: Changes::new(),
             picture: None,
         }
     }
 
     fn tools() -> ToolServer {
-        ToolServer { program: "chameleon".into(), args: vec![] }
+        ToolServer { program: "chameleon".into(), args: vec![], check: false }
     }
 
     #[test]
@@ -497,13 +848,23 @@ pub(crate) mod tests {
         let beat = Heartbeat {
             every: "2h".to_string().try_into().unwrap(),
             message: "say \"hi\"\nor rest".into(),
+            can_rewrite: true,
+            can_choose_next: true,
         };
         moth.change(Setting::Heartbeat(Some(beat.clone()))).unwrap();
         moth.change(Setting::Cache(Cache::Short)).unwrap();
         moth.change(Setting::Model(Some("haiku".into()))).unwrap();
-        let access = Access { folders: vec!["/home/a b".into()], shell: true, ask: false };
+        let access = Access {
+            reach: Reach::Container,
+            image: Some("fedora".into()),
+            folders: vec!["/home/a b".into()],
+            shell: true,
+            ask: Ask::Risky,
+        };
         moth.change(Setting::Access(access.clone())).unwrap();
-        moth.change(Setting::User(Some("Bee".into()))).unwrap();
+        assert!(moth.records().is_some(), "they can look back unless the user says no");
+        moth.change(Setting::PrivateTranscripts(true)).unwrap();
+        assert!(moth.records().is_none());
         moth.change(Setting::Soul("A loud moth.".into())).unwrap();
         assert_eq!(moth.soul().unwrap(), "A loud moth.\n");
         let text = fs::read_to_string(&path).unwrap();
@@ -511,8 +872,32 @@ pub(crate) mod tests {
         let read = home.open("moth").unwrap().settings;
         assert_eq!(read, moth.settings);
         assert_eq!((read.heartbeat, read.cache), (Some(beat), Cache::Short));
-        assert_eq!((read.access, read.user), (access, Some("Bee".into())));
+        assert_eq!(read.access, access);
         assert_eq!(read.engine, EngineSettings::Claude { model: Some("haiku".into()) });
+
+        let every = "10m".to_string().try_into().ok();
+        let rule = |on: &str| Rule {
+            on: on.into(),
+            from: vec!["a".into()],
+            message: Some("hi".into()),
+            at_most_every: every,
+            quiet: serde_json::from_str(r#"{"from": "23:00", "to": "08:00"}"#).unwrap(),
+            ..Rule::default()
+        };
+        let rules = vec![rule("mail.new"), rule("chat.*")];
+        moth.change(Setting::Wake(rules.clone())).unwrap();
+        moth.change(Setting::Missed(Missed::Drop)).unwrap();
+        moth.change(Setting::Skills(vec!["pots".into()])).unwrap();
+        let read = home.open("moth").unwrap().settings;
+        assert_eq!((read.wake, read.skills), (rules, vec!["pots".into()]));
+        assert_eq!(read.missed, Missed::Drop);
+        moth.change(Setting::Wake(vec![])).unwrap();
+        assert!(home.open("moth").unwrap().settings.wake.is_empty());
+
+        moth.change(Setting::Asleep(true)).unwrap();
+        assert!(home.open("moth").unwrap().settings.asleep);
+        moth.change(Setting::Asleep(false)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("asleep"));
 
         moth.change(Setting::Heartbeat(None)).unwrap();
         moth.change(Setting::Model(None)).unwrap();
@@ -544,6 +929,41 @@ pub(crate) mod tests {
         assert_eq!(home.open("little moth").unwrap().settings, agent("Little Moth").settings);
         assert!(home.create(agent("little-moth")).is_err(), "never overwrites an agent");
         assert!(home.open("..").is_err());
+    }
+
+    #[test]
+    fn they_can_choose_their_own_name_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        home.create(agent("Moth")).unwrap();
+        let mut new = agent("");
+        (new.settings.pronouns, new.settings.up_to_them) = (None, vec![Own::Name, Own::Pronouns]);
+        let mut first = home.create(new.clone()).unwrap();
+        assert_eq!(home.create(new).unwrap().settings.name, "New agent 2");
+        assert_eq!((first.settings.name.as_str(), first.id().as_str()), ("New agent", "new-agent"));
+
+        assert!(first.change(Setting::Name("moth".into())).is_err(), "that's someone else");
+        first.change(Setting::Name("Reed".into())).unwrap();
+        assert_eq!(first.settings.up_to_them, [Own::Pronouns]);
+        first.change(Setting::Pronouns(Some("xe/xem".into()))).unwrap();
+        assert!(first.settings.up_to_them.is_empty());
+        assert_eq!(home.open("reed").unwrap().id(), "new-agent");
+        assert_eq!(home.open("new-agent").unwrap().settings.name, "Reed");
+        assert!(home.check_name("Reed").is_err());
+    }
+
+    #[test]
+    fn deleting_someone_leaves_nothing_of_them_and_everyone_else() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        home.create(agent("Newt")).unwrap();
+        for _ in 0..2 {
+            let moth = home.create(agent("Moth")).unwrap();
+            fs::create_dir_all(home.run().join("moth")).unwrap();
+            home.delete(&moth).unwrap();
+            assert!(home.open("moth").is_err() && !home.run().join("moth").exists());
+            assert_eq!(fs::read_dir(home.profiles()).unwrap().count(), 1, "only Newt");
+        }
     }
 
     #[test]
@@ -579,10 +999,11 @@ pub(crate) mod tests {
         let mut new = agent("Plain");
         new.settings.memory = MemoryStyle::None;
         new.settings.keepsakes = false;
+        new.settings.can_edit_self = false;
         new.settings.transcripts = false;
         let profile = home.create(new).unwrap();
         assert_eq!(files::list(&profile.folder).unwrap(), ["SOUL.md", "profile.toml"]);
-        let chat = profile.open_chat(&home, tools()).unwrap();
+        let chat = profile.open_chat(&home, tools(), &[]).unwrap();
         assert!(chat.agent.tools.is_none() && chat.transcript.is_none());
     }
 
@@ -613,7 +1034,7 @@ pub(crate) mod tests {
         let old = "name = \"a\"\nmemory = \"none\"\ntranscripts = false\nkeepsakes = false\n\
                    [engine]\nkind = \"claude\"\n";
         let settings: Settings = toml::from_str(old).unwrap();
-        assert!(settings.user.is_none() && !settings.access.any() && settings.access.ask);
+        assert!(!settings.access.any() && settings.access.ask == Ask::Always);
     }
 
     #[test]
@@ -621,7 +1042,7 @@ pub(crate) mod tests {
         let folder = tempfile::tempdir().unwrap();
         let home = Home::at(folder.path().join("home"));
         let profile = home.create(agent("Moth")).unwrap();
-        let chat = profile.open_chat(&home, tools()).unwrap();
+        let chat = profile.open_chat(&home, tools(), &[]).unwrap();
         let file = folder.path().join("leaf.txt");
         fs::write(&file, "green").unwrap();
         assert!(chat.give(&file).unwrap().ends_with("leaf.txt"));

@@ -172,9 +172,10 @@ impl Talk {
                 let usage = format!("[{input} tokens in, {cached} of them cached, {output} out]");
                 self.usage = Some(usage);
             }
-            Update::Ask { ask, what } => {
+            Update::Ask { ask, what, why } => {
                 self.asks.push_back(ask);
-                print!("\n{} wants to {}\nyes or no? ", self.name, what.trim_end());
+                let why = why.map(|why| format!("\nRisky: {why}")).unwrap_or_default();
+                print!("\n{} wants to {}{why}\nyes or no? ", self.name, what.trim_end());
             }
             Update::Answered { ask, allowed } => {
                 // Still here if it was answered somewhere else, or not at all.
@@ -203,6 +204,7 @@ impl Talk {
                 }
             }
             Update::Hello { .. } => {}
+            Update::Ended => return Err(format!("{} isn't running any more", self.name).into()),
             Update::Error { text } => return Err(text.into()),
         }
         Ok(stdout().flush()?)

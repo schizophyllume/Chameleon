@@ -2,7 +2,9 @@
 
 An agent harness that's bare bones by default and easy to add to. The plan is in [DESIGN.md](DESIGN.md).
 
-It's early. There's a window and a terminal version, and only Linux has been tested so far. Each agent has their own folder, personality, memory, keepsakes and transcripts. They keep running in the background, and can wake up on a timer.
+**Agents can be wrong. Check anything important.**
+
+It's early, and only Linux has been tested so far. There's a window and a terminal version. Each agent has their own folder, personality, memory, keepsakes and transcripts. They keep running in the background, and can wake up on a timer or when something happens.
 
 ## Try it
 You need [Rust](https://rustup.rs). From this folder:
@@ -14,8 +16,10 @@ chameleon chat NAME
 ```
 
 Setup asks how to connect to a model:
-- **Claude Code, Codex or Antigravity:** uses your own copy. Install it and sign in there first. Antigravity hasn't been tried with a real account yet.
-- **API providers, resellers and local models:** uses pi, which needs Node 22.19 or newer. Chameleon tells you how to install it the first time.
+- **Claude Code, Codex or Antigravity:** uses your own copy. Antigravity hasn't been tried with a real account yet.
+- **API providers, resellers and local models:** uses [pi](https://github.com/earendil-works/pi).
+
+Whatever's missing, setup says where it comes from and offers to install it.
 
 In a terminal chat:
 - `/give FILE` gives your agent a file
@@ -29,17 +33,24 @@ The window is built separately, because it needs [Tauri's system packages](https
 cargo build -p chameleon -p chameleon-app
 ./target/debug/chameleon-app
 ```
-The first time, a wizard helps you make an agent, one question at a time, starting with how they remember. After that:
-- **The side panel** shows an agent's model, heartbeat, cache, permissions, personality and lifetime tokens. Click a setting to change it.
-- **Settings** has the look (colours, corners, fonts), starting at login, and your own word for "agent" if you'd like a different one.
+A wizard makes your first agent with you. After that:
+- **The side panel** shows an agent's settings and lifetime tokens. Click a setting to change it. "What they're told" is everything they read at the start of a chat and where each part comes from. You can edit Chameleon's parts, copy the whole thing, and add the time to every message.
+- **Programs** are switches for things you run beside Chameleon, such as a game or a bot. There are none until you add one in Settings. The dot shows whether it's really running, and closing Chameleon leaves them on.
+- **Settings** has the look, your name and pronouns, your programs, starting at login, and your own word for "agent".
 
 The page is plain HTML, CSS and JavaScript in [app/ui](app/ui), with nothing to compile it with, so it's easy to change. The wizard's questions are a list in [wizard.js](app/ui/wizard.js), and the settings menu's sections are a list in [settings.js](app/ui/settings.js).
 
 ## Running in the background
 ```
+chameleon sleep NAME        keeps one without running them, until `chameleon wake NAME`
+chameleon delete NAME       deletes one for good, after asking
 chameleon status            your agents, their heartbeats and any errors
 chameleon start             chat does this for you
 chameleon stop              stops every agent
+chameleon programs          your programs, and whether they're running
+chameleon programs on NAME  turn one on (or off)
+chameleon install PART      claude, codex, antigravity, pi or container
+chameleon update PART       claude, codex or antigravity
 chameleon service install   start whenever you log in
 chameleon service remove    undo that
 ```
@@ -57,26 +68,75 @@ Agents live in `~/chameleon/profiles/`, or in the folder set by `CHAMELEON_HOME`
 ```
 profile.toml    settings
 SOUL.md         who they are
+prompt/         your words in place of Chameleon's, if you changed any
 memory/         MEMORY.md, which they always see, and archive/, which they can search
 keepsakes/      things they chose to keep
 transcripts/    one file per chat
+home/           their home folder, if they work in a container
+addons/         what their add-ons keep
+skills/         skills only they have
+missed/         what happened without waking them
 usage.json      how many tokens they've used in total
 ```
-Next to `profiles/`, `theme.toml` is how the window looks and `config.toml` has your word for "agent".
+Next to `profiles/`, `addons/` and `skills/` are shared by everyone, `theme.toml` is how the window looks, `config.toml` is about you, and `programs.toml` lists your programs:
+```toml
+[[program]]
+name = "Radio"
+service = "radio.service"      # one of your own systemd services
+
+[[program]]
+name = "Moth's game"
+start = "steam steam://rungameid/123"
+folder = "/home/you/games"     # optional
+process = "Game.exe"           # only if the command opens something else and finishes
+```
+Turning a program off asks it to close, and makes it after 8 seconds. With `process`, that's everything of yours running under that name.
 
 You can read and edit all of it. API keys are in your system keyring, not here.
 
+## Who looks after their memory
+They do. With **Background review** on, a copy of them also reads each chat once it goes quiet and saves what they missed. You both see what it changed. It's off by default.
+
+If you edit their memory files yourself, they're told what changed.
+
+You can leave their name and pronouns for them to choose. They can also edit their own personality and pronouns, unless you turn that off. The chat shows each change.
+
 ## What agents can touch
-Only their own memory and keepsakes, unless you allow more in setup:
-- **Folders:** they can read and change files in the ones you list.
-- **Commands:** a command can reach everything you can, not just those folders.
-- **Ask first:** on by default. You see each change or command and can say no.
+Their own memory and keepsakes, and what you choose in setup:
+
+| | Commands can reach | Enforced? |
+|---|---|---|
+| **In a container** | the folders you add, and the internet | yes, by Podman or Docker |
+| **Let them loose** | anything you can | nothing to enforce |
+| **Just trust** | anything you can, but they're told to stay in the folders you add | no |
+
+They can run commands without asking, unless you change **Ask me first**:
+- **Risky ones:** a model reads each change or command first, and you're asked about what it stops. With Claude Code that's its own check (auto mode), which also sees the chat, so something you told them to do usually goes through. Otherwise it's a copy of the agent's model. It can miss things, so it's no replacement for a container. Antigravity can't do this.
+- **Always:** you're asked every time.
+
+Antigravity also has its own tools, which run outside the container.
 
 With Claude Code, the program itself tells the agent your email address. Chameleon can't turn that off, so it tells the agent to keep it private.
+
+## Add-ons, skills and helpers
+An add-on is a folder that can give an agent tools, something to be told at the start of each chat, a new memory, or a connection to something that wakes them. A skill is a folder with instructions they read when they need them. Turn them on in the wizard or the side panel.
+
+**Add-ons aren't held in by the container.** They run as you, so the window shows every command they'd run before you turn one on.
+
+Any script can wake an agent too, once "Wakes for" has a rule for it. Rules can wait for a burst to end or have quiet hours, and agents can suggest their own:
+```
+chameleon wake fern door.rang "Someone's at the door"
+```
+
+A **helper** is an agent made for one job: building a memory or an add-on you describe, or bringing memories in from another app. They ask you before every change. When they're done, you can remove them, and what they made stays.
 
 ## Adding to it
 [DESIGN.md](DESIGN.md) explains the parts and why they're split that way. The files to change for:
 - **A tool:** list it and handle it in [daemon/src/tools.rs](crates/daemon/src/tools.rs). Tools that ask the user first go in the first `match` in `call`.
+- **An add-on or skill:** no need to change Chameleon. See [docs/addons.md](docs/addons.md).
+- **What an agent is told:** [core/src/instructions.rs](crates/core/src/instructions.rs), and [core/src/added.rs](crates/core/src/added.rs) for what the engines add.
+- **What a helper, background review or the check for risky commands is told:** [helpers/](helpers).
+- **Something to install:** [daemon/src/install.rs](crates/daemon/src/install.rs).
 - **An agent setting:** [core/src/profile.rs](crates/core/src/profile.rs), then where it's asked: [cli/src/setup.rs](crates/cli/src/setup.rs), and [wizard.js](app/ui/wizard.js) and [side.js](app/ui/side.js) for the window.
 - **An engine:** its own file in [engine/src](crates/engine/src) that implements `Protocol`, then `Engine` in [lib.rs](crates/engine/src/lib.rs), `EngineSettings` in [core/src/profile.rs](crates/core/src/profile.rs), [daemon/src/models.rs](crates/daemon/src/models.rs), both setups above, and [app/src/main.rs](app/src/main.rs).
 

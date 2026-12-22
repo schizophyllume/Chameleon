@@ -5,10 +5,28 @@ use crate::profile::Home;
 use serde::{Deserialize, Serialize};
 use std::io;
 
+/// What someone agrees to before their first agent.
+pub const TERMS: [&str; 4] = [
+    "Agents can be wrong. Check anything important.",
+    "They can change and delete things for real. You choose what they can touch, and what they do \
+     there is on you.",
+    "What's said in a chat goes to whoever runs the model, under their terms.",
+    "Chameleon is free, and comes with no warranty.",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub you: You,
     pub words: Words,
+}
+
+/// The user, as every agent knows them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct You {
+    pub name: Option<String>,
+    pub pronouns: Option<String>,
 }
 
 impl Config {
@@ -110,7 +128,8 @@ mod tests {
         let home = Home::at(folder.path().join("home"));
         assert_eq!(Config::load(&home).unwrap(), Config::default());
         let words = Words { agent: "bee".into(), agents: "bees".into() };
-        let config = Config { words };
+        let you = You { name: Some("Robin".into()), pronouns: Some("they/them".into()) };
+        let config = Config { you, words };
         config.save(&home).unwrap();
         assert_eq!(Config::load(&home).unwrap(), config);
     }

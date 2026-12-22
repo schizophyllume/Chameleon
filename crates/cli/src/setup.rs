@@ -1,28 +1,57 @@
 //! Setup for a new agent, in the terminal. The work itself is in `chameleon-core`.
 
 use crate::{Result, service, words};
-use chameleon_core::access::Access;
+use chameleon_core::access::{Access, Ask, Reach};
+use chameleon_core::config::{Config, TERMS};
 use chameleon_core::heartbeat::{Every, Heartbeat};
 use chameleon_core::profile::{
-    Cache, EngineSettings, Home, MemoryStyle, NewAgent, Settings, picture_type,
+    Cache, EngineSettings, Home, MemoryStyle, NewAgent, Own, Settings, picture_type,
 };
 use chameleon_core::secrets;
+use chameleon_daemon::install::{self, Need, Part};
 use chameleon_engine::pi::is_claude_plan_login;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 pub fn run(home: &Home) -> Result<()> {
     println!("{}", words(home).apply("Let's make a new agent."));
-    println!("Press Enter to take the answer in [brackets].");
-    println!("Everything can be changed later.\n");
+    println!("Press Enter to take the answer in [brackets].\n");
 
+    // Once, not for every agent.
+    if !home.is_set_up() {
+        for term in TERMS {
+            println!("- {term}");
+        }
+        if !yes_or_no("Agree?", true)? {
+            return Ok(());
+        }
+        println!();
+        let mut config = Config::load(home)?;
+        config.you.name = optional("What should they call you? Press Enter to skip.")?;
+        config.you.pronouns = optional("Your pronouns? Press Enter to skip.")?;
+        config.save(home)?;
+        println!();
+    }
+
+    let mut up_to_them = vec![];
     let name = loop {
-        let name = ask("What's their name?", None)?;
+        let name = ask("What's their name? Press Enter to let them decide later.", Some(""))?;
+        if name.is_empty() {
+            up_to_them.push(Own::Name);
+            break name;
+        }
         match home.check_name(&name) {
             Ok(()) => break name,
             Err(error) => println!("  {error}"),
         }
     };
+    let pronouns =
+        optional("Their pronouns? Press Enter for \"they\", or say \"later\" to let them decide.")?;
+    let pronouns = pronouns.filter(|pronouns| {
+        let later = pronouns.eq_ignore_ascii_case("later");
+        up_to_them.extend(later.then_some(Own::Pronouns));
+        !later
+    });
     let picture = loop {
         let path = ask("A picture of them? Give a file, or press Enter to skip.", Some(""))?;
         if path.is_empty() {
@@ -47,9 +76,9 @@ pub fn run(home: &Home) -> Result<()> {
         soul.push('\n');
     }
 
-    let user = optional("\nWhat should they call you? Press Enter to skip.")?;
+    let can_edit_self = yes_or_no("Let them edit this and their pronouns?", true)?;
 
-    let (engine, key) = engine()?;
+    let (engine, key) = engine(home)?;
 
     let memory = match choose(
         "How should they remember things?",
@@ -63,12 +92,25 @@ pub fn run(home: &Home) -> Result<()> {
         1 => MemoryStyle::File,
         _ => MemoryStyle::None,
     };
-    let transcripts = yes_or_no("\nSave every chat in their folder?", true)?;
+    let transcripts =
+        yes_or_no("\nKeep a full record of every chat? They can look back through it.", true)?;
+    let private_transcripts =
+        transcripts && yes_or_no("Keep that record from them, so only you can look back?", false)?;
+    let background_review = transcripts
+        && memory != MemoryStyle::None
+        && yes_or_no(
+            "Background review? A copy of them reads each chat over and saves what they missed. \
+             Without it, their memory is up to them.",
+            false,
+        )?;
     let keepsakes = yes_or_no(
         "Give them a keepsakes folder, for pictures and moments they want to keep?",
         true,
     )?;
     let access = access()?;
+    if access.shell && access.reach == Reach::Container {
+        get_ready(home, Part::Container)?;
+    }
     let heartbeat = heartbeat()?;
 
     // The key first: if the keyring fails, there's no half-working agent.
@@ -77,16 +119,27 @@ pub fn run(home: &Home) -> Result<()> {
     }
     let settings = Settings {
         name,
-        user,
         memory,
         transcripts,
+        private_transcripts,
         keepsakes,
         cache: Cache::default(),
+        addons: vec![],
+        skills: vec![],
+        missed: Default::default(),
+        pronouns,
+        asleep: false,
+        up_to_them,
+        tell_time: false,
+        background_review,
+        can_edit_self,
         engine,
         access,
         heartbeat,
+        wake: vec![],
+        helps: None,
     };
-    let profile = home.create(NewAgent { settings, soul, picture })?;
+    let profile = home.create(NewAgent { settings, soul, prompt: Default::default(), picture })?;
     println!("\n{} is ready, in {}", profile.settings.name, profile.folder.display());
     if profile.settings.heartbeat.is_some() {
         println!("\nHeartbeats only happen while Chameleon is running.");
@@ -102,10 +155,27 @@ pub fn run(home: &Home) -> Result<()> {
 }
 
 fn access() -> Result<Access> {
-    println!("\nWhich of your folders can they use? One per line, then an empty line.");
-    println!("(Leave it empty to keep your files private.)");
     let mut access = Access::default();
-    loop {
+    let container = match chameleon_daemon::container::runtime() {
+        Some(_) => "",
+        None => " (needs Podman or Docker)",
+    };
+    access.reach = match choose(
+        "What can they touch?",
+        &[
+            &format!("Commands run in a container with only the folders you add{container}"),
+            "Everything you can",
+            "The folders you add, on trust: they're told to stay there, but a command could leave",
+        ],
+    )? {
+        0 => Reach::Container,
+        1 => Reach::Everything,
+        _ => Reach::Trust,
+    };
+    if access.reach != Reach::Everything {
+        println!("\nWhich folders? One per line, then an empty line.");
+    }
+    while access.reach != Reach::Everything {
         let line = read_line("  ")?;
         if line.is_empty() {
             break;
@@ -117,12 +187,17 @@ fn access() -> Result<Access> {
             println!("  there's no folder at {}", folder.display());
         }
     }
-    access.shell = yes_or_no(
-        "Can they run commands? A command can reach everything you can, not just those folders.",
-        false,
-    )?;
+    access.shell = yes_or_no("Can they run commands?", true)?;
+    access.ask = Ask::Never;
     if access.any() {
-        access.ask = yes_or_no("Ask you before each change or command?", true)?;
+        access.ask = match choose(
+            "Ask you before each change or command?",
+            &["Never", "Risky ones: a model reads each one first, and can miss things", "Always"],
+        )? {
+            0 => Ask::Never,
+            1 => Ask::Risky,
+            _ => Ask::Always,
+        };
     }
     Ok(access)
 }
@@ -140,11 +215,19 @@ fn heartbeat() -> Result<Option<Heartbeat>> {
         }
     };
     let message = ask("What should it say to them?", Some("This time is yours."))?;
-    Ok(Some(Heartbeat { every, message }))
+    let can_rewrite = yes_or_no("Can they rewrite that?", false)?;
+    let can_choose_next = yes_or_no(
+        &format!(
+            "Can they choose when the next one is? If they don't, it's {}.",
+            String::from(every)
+        ),
+        false,
+    )?;
+    Ok(Some(Heartbeat { every, message, can_rewrite, can_choose_next }))
 }
 
 /// The engine, and its key if there's a new one to save.
-fn engine() -> Result<(EngineSettings, Option<String>)> {
+fn engine(home: &Home) -> Result<(EngineSettings, Option<String>)> {
     let installed = |program: &str| match which::which(program) {
         Ok(_) => "",
         Err(_) => " (not installed)",
@@ -159,7 +242,9 @@ fn engine() -> Result<(EngineSettings, Option<String>)> {
             "A local model or a reseller, by its address",
         ],
     )?;
-    let own_model = "Which model? Press Enter for its default.";
+    let part = [Part::Claude, Part::Codex, Part::Antigravity, Part::Pi, Part::Pi][choice];
+    get_ready(home, part)?;
+    let own_model = "Which model? Press Enter for the default.";
     Ok(match choice {
         0 => (EngineSettings::Claude { model: optional(own_model)? }, None),
         1 => (EngineSettings::Codex { model: optional(own_model)? }, None),
@@ -177,6 +262,30 @@ fn engine() -> Result<(EngineSettings, Option<String>)> {
             (EngineSettings::Endpoint { url, model }, key)
         }
     })
+}
+
+/// Offers to install a part, or sign in to it, if that's still to do.
+fn get_ready(home: &Home, part: Part) -> Result<()> {
+    // Setup runs on a thread of its own, so it can wait here.
+    let runtime = tokio::runtime::Handle::current();
+    while let Some(need) = runtime.block_on(install::need(home, part))? {
+        let (step, question) = match need {
+            Need::Install { from, to } => {
+                ("install", format!("\nThis isn't installed yet. Get it from {from}, into {to}?"))
+            }
+            Need::SignIn => ("sign in", "\nYou aren't signed in. Do that now?".into()),
+        };
+        if !yes_or_no(&question, true)? {
+            break;
+        }
+        if let Err(error) = runtime.block_on(crate::install(home, step, part)) {
+            println!("  that didn't work: {error}");
+            if !yes_or_no("Try again?", true)? {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Asks for a key without showing it. None keeps whatever is already saved.
@@ -248,7 +357,7 @@ fn choose(question: &str, options: &[&str]) -> Result<usize> {
     }
 }
 
-fn yes_or_no(question: &str, default: bool) -> Result<bool> {
+pub fn yes_or_no(question: &str, default: bool) -> Result<bool> {
     println!("{question}");
     let shown = if default { "yes" } else { "no" };
     loop {

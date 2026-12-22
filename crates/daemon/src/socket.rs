@@ -48,6 +48,12 @@ pub async fn connect(home: &Home, open: &Open) -> io::Result<Connection> {
     Ok(connection)
 }
 
+/// Asks the daemon one thing.
+pub async fn ask<T: DeserializeOwned>(home: &Home, open: &Open) -> io::Result<T> {
+    let answer = connect(home, open).await?.next().await?;
+    answer.ok_or_else(|| io::Error::other("Chameleon stopped"))
+}
+
 /// How everyone's doing. None if the daemon isn't running.
 pub async fn status(home: &Home) -> io::Result<Option<Status>> {
     use io::ErrorKind::{BrokenPipe, ConnectionRefused, ConnectionReset, NotFound};
