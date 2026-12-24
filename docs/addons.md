@@ -134,3 +134,7 @@ A memory add-on usually has `start` print what the agent should always know, `af
 ```
 chameleon addon try FOLDER
 ```
+
+## Discord voice (experimental, off by default)
+
+The [foreground voice connector](../addons/discord/voice/README.md) is a separate build and a separate, restricted agent profile. It does not make the text connector listen. Use only with a consenting caller and a dedicated bot. Never run two Gateways for the same bot.

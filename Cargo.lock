@@ -523,14 +523,17 @@ dependencies = [
 name = "chameleon"
 version = "0.1.0"
 dependencies = [
+ "chameleon-addon",
  "chameleon-core",
  "chameleon-daemon",
  "chameleon-discord",
  "chameleon-engine",
  "chameleon-network",
  "chameleon-x",
+ "jiff",
  "rpassword",
  "serde_json",
+ "tempfile",
  "tokio",
  "which",
 ]
