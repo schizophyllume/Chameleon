@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+voice = ["dep:chameleon-addon", "dep:tempfile", "dep:jiff"]
+
 [dependencies]
+chameleon-addon = { path = "../addon", optional = true }
+tempfile = { version = "3", optional = true }
+jiff = { version = "1", optional = true }
 chameleon-core = { path = "../core" }
 chameleon-daemon = { path = "../daemon" }
 chameleon-engine = { path = "../engine" }

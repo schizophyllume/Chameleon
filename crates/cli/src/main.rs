@@ -2,6 +2,8 @@ mod addon;
 mod chat;
 mod service;
 mod setup;
+#[cfg(feature = "voice")]
+mod voice;
 
 use chameleon_core::addons::{Added, Addon, official};
 use chameleon_core::config::{Config, Words};
@@ -65,6 +67,10 @@ async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        #[cfg(feature = "voice")]
+        ["voice-session", name, speaker] => voice::session(name, speaker).await,
+        #[cfg(feature = "voice")]
+        ["voice-clock"] => Ok(voice::clock()?),
         // The keyring and the questions block, so they get their own thread.
         ["new"] => {
             let home = Home::find()?;
