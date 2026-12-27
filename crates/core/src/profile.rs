@@ -9,14 +9,16 @@ use crate::helpers::Helps;
 use crate::instructions::{self, CHANGEABLE, Changes};
 use crate::missed::Missed;
 use crate::skills::Skill;
+use crate::userkeys::{self, UserKey};
 use crate::wake::Rule;
-use crate::{heartbeat::Heartbeat, keepsakes::Keepsakes};
 use crate::{
+    chats::Chats,
     memory::Memory,
     secrets,
     transcript::{Records, Transcript},
 };
-use chameleon_engine::{Agent, Engine, ToolServer, pi::Source};
+use crate::{heartbeat::Heartbeat, keepsakes::Keepsakes};
+use chameleon_engine::{Agent, Engine, ToolServer, Web, pi::Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -147,6 +149,7 @@ impl Home {
         for answers in agent.settings.addon_settings.values() {
             answers::forget_replaced(answers, &Answers::new())?;
         }
+        userkeys::leave(self, &agent.id())?;
         // Moved first, so nobody finds half an agent if this fails.
         let gone = self.profiles().join(format!(".gone-{}", agent.id()));
         remove(&gone)?;
@@ -219,12 +222,17 @@ pub struct Settings {
     /// Tools the user turned off, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_off: Vec<String>,
+    /// What they can use of the engine's own web tools. See [`EngineSettings::web`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web: Vec<Web>,
     /// Skills they can read, besides the ones their add-ons bring.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     /// What happens to things that don't wake them.
     #[serde(default)]
     pub missed: Missed,
+    /// How hard they think, in the engine's own word for it. None is the engine's default.
+    pub effort: Option<String>,
     pub engine: EngineSettings,
     #[serde(default)]
     pub access: Access,
@@ -239,6 +247,11 @@ pub struct Settings {
 impl Settings {
     pub fn can_use(&self, tool: &str) -> bool {
         self.tools_off.iter().all(|off| off != tool)
+    }
+
+    /// The program that saves their chats. Without the full record, nothing does.
+    pub fn keeps_chats(&self) -> Option<&'static str> {
+        self.engine.keeper().filter(|_| self.transcripts)
     }
 
     /// With a tool that's off, the setting it belongs to is off too.
@@ -310,6 +323,8 @@ pub enum Setting {
     Cache(Cache),
     /// None is the engine's default.
     Model(Option<String>),
+    /// None is the engine's default.
+    Effort(Option<String>),
     Access(Access),
     /// Who they are, in `SOUL.md`.
     Soul(String),
@@ -330,8 +345,12 @@ pub enum Setting {
     UpToThem(Vec<Own>),
     TellTime(bool),
     ToolsOff(Vec<String>),
+    Web(Vec<Web>),
     /// Their own words for a part of what they're told. None goes back to Chameleon's.
     Prompt(String, Option<String>),
+    /// Which helper waits to hear from this one.
+    #[serde(skip)]
+    AskedBy(Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -395,6 +414,30 @@ impl EngineSettings {
     /// Whether the model can be chosen here.
     pub fn has_model_setting(&self) -> bool {
         !matches!(self, EngineSettings::Antigravity {})
+    }
+
+    /// Whether `effort` does anything.
+    pub fn has_effort_setting(&self) -> bool {
+        !matches!(self, EngineSettings::Antigravity {} | EngineSettings::Endpoint { .. })
+    }
+
+    /// The web tools it has that can be switched. Codex's search opens pages too.
+    pub fn web(&self) -> &'static [Web] {
+        match self {
+            EngineSettings::Claude { .. } => &[Web::Search, Web::Open],
+            EngineSettings::Codex { .. } => &[Web::Search],
+            _ => &[],
+        }
+    }
+
+    /// The program that can save chats for it. Antigravity's can't be carried on with yet.
+    pub fn keeper(&self) -> Option<&'static str> {
+        match self {
+            EngineSettings::Claude { .. } => Some("claude"),
+            EngineSettings::Codex { .. } => Some("codex"),
+            EngineSettings::Antigravity {} => None,
+            EngineSettings::Provider { .. } | EngineSettings::Endpoint { .. } => Some("pi"),
+        }
     }
 
     fn model(&self) -> Option<&String> {
@@ -525,11 +568,28 @@ impl Profile {
         let explain = |error: String| invalid(format!("{}: {error}", path.display()));
         let settings = fs::read_to_string(&path).map_err(|error| explain(error.to_string()))?;
         let settings = toml::from_str(&settings).map_err(|error| explain(error.to_string()))?;
-        Ok(Profile { folder, settings })
+        let mut profile = Profile { folder, settings };
+        profile.give_own_folder()?;
+        Ok(profile)
+    }
+
+    /// For whatever they make or want to keep.
+    pub fn own_folder(&self) -> PathBuf {
+        self.folder.join("workspace")
+    }
+
+    /// Made here, so agents from before there was one get it too.
+    fn give_own_folder(&mut self) -> io::Result<()> {
+        if self.settings.helps.is_none() {
+            let own = self.own_folder();
+            fs::create_dir_all(&own)?;
+            self.settings.access.own = Some(own);
+        }
+        Ok(())
     }
 
     /// Changes one setting in `profile.toml` and leaves the rest of the file, with any comments,
-    /// as the user wrote it. A new model or cache time starts with the agent's next chat.
+    /// as the user wrote it. A new model, effort or cache time starts with the agent's next chat.
     pub fn change(&mut self, setting: Setting) -> io::Result<()> {
         let path = self.folder.join("profile.toml");
         let mut file: toml_edit::DocumentMut =
@@ -559,7 +619,7 @@ impl Profile {
                     Cache::Long => "1h",
                 });
             }
-            Setting::Access(Access { reach, image, folders, shell, ask }) => {
+            Setting::Access(Access { reach, image, folders, shell, projects, ask, own: _ }) => {
                 file["access"]["reach"] = toml_edit::value(match reach {
                     Reach::Container => "container",
                     Reach::Everything => "everything",
@@ -574,6 +634,7 @@ impl Profile {
                 let folders = folders.iter().map(|folder| folder.display().to_string());
                 file["access"]["folders"] = toml_edit::value(toml_edit::Array::from_iter(folders));
                 file["access"]["shell"] = toml_edit::value(shell);
+                file["access"]["projects"] = toml_edit::value(projects);
                 file["access"]["ask"] = toml_edit::value(match ask {
                     Ask::Never => "never",
                     Ask::Risky => "risky",
@@ -611,7 +672,11 @@ impl Profile {
             Setting::Asleep(false) => drop(file.remove("asleep")),
             Setting::TellTime(on) => file["tell_time"] = toml_edit::value(on),
             Setting::Name(name) => {
-                self.home().check_name(&name)?;
+                // Their own name written another way is no clash.
+                let id = files::slug(&name);
+                if id != self.id() && id != files::slug(&self.settings.name) {
+                    self.home().check_name(&name)?;
+                }
                 file["name"] = toml_edit::value(name.trim());
                 leave(&mut file, self.up_to_them_without(Own::Name));
             }
@@ -626,6 +691,21 @@ impl Profile {
             Setting::ToolsOff(tools) if tools.is_empty() => drop(file.remove("tools_off")),
             Setting::ToolsOff(tools) => {
                 file["tools_off"] = toml_edit::value(toml_edit::Array::from_iter(tools));
+            }
+            Setting::Web(web) if web.is_empty() => drop(file.remove("web")),
+            Setting::Web(web) => {
+                let web = toml::to_string(&BTreeMap::from([("web", web)]));
+                let web = web.map_err(io::Error::other)?;
+                let mut web: toml_edit::DocumentMut = web.parse().map_err(io::Error::other)?;
+                file["web"] = web.remove("web").unwrap_or_default();
+            }
+            Setting::AskedBy(helper) => {
+                let helps = file.get_mut("helps").and_then(|helps| helps.as_table_like_mut());
+                let helps = helps.ok_or_else(|| invalid("they aren't a helper"))?;
+                match helper {
+                    Some(helper) => helps.insert("asked_by", toml_edit::value(helper)),
+                    None => helps.remove("asked_by"),
+                };
             }
             Setting::Prompt(part, text) => return self.change_prompt(&part, text.as_deref()),
             Setting::Missed(missed) => {
@@ -647,6 +727,10 @@ impl Profile {
             Setting::Soul(soul) => {
                 return files::write(&self.folder.join("SOUL.md"), &format!("{}\n", soul.trim()));
             }
+            Setting::Effort(Some(effort)) => file["effort"] = toml_edit::value(effort),
+            Setting::Effort(None) => {
+                file.remove("effort");
+            }
             Setting::Model(Some(model)) => file["engine"]["model"] = toml_edit::value(model),
             Setting::Model(None) => {
                 file["engine"].as_table_like_mut().map(|engine| engine.remove("model"));
@@ -655,6 +739,7 @@ impl Profile {
         let text = file.to_string();
         // Checked before it's saved, so a bad change can't break the agent.
         self.settings = toml::from_str(&text).map_err(|error| invalid(error.message()))?;
+        self.give_own_folder()?;
         files::write(&path, &text)
     }
 
@@ -725,6 +810,24 @@ impl Profile {
         }))
     }
 
+    /// Copies this one in, in place of any they had. None takes it away.
+    pub fn change_picture(&self, picture: Option<&Path>) -> io::Result<()> {
+        let old = self.picture()?;
+        let new = match picture {
+            Some(picture) => {
+                let new = self.folder.join(format!("picture.{}", picture_type(picture)?));
+                // It can be the one they have already.
+                files::write_bytes(&new, &fs::read(picture)?)?;
+                Some(new)
+            }
+            None => None,
+        };
+        match old.filter(|old| Some(old) != new.as_ref()) {
+            Some(old) => fs::remove_file(old),
+            None => Ok(()),
+        }
+    }
+
     /// The add-ons that are on for them.
     pub fn addons(&self) -> io::Result<Vec<Addon>> {
         let home = self.home();
@@ -746,7 +849,12 @@ impl Profile {
         saved.and(forgotten)
     }
 
-    fn home(&self) -> Home {
+    /// The user's keys that they can use.
+    pub fn keys(&self) -> io::Result<Vec<UserKey>> {
+        userkeys::of(&self.home(), &self.id())
+    }
+
+    pub fn home(&self) -> Home {
         let home = self.folder.parent().and_then(Path::parent);
         Home::at(home.unwrap_or(&self.folder))
     }
@@ -810,6 +918,16 @@ impl Profile {
         self.folder.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
+    fn effort(&self) -> Option<String> {
+        self.settings.effort.clone().filter(|_| self.settings.engine.has_effort_setting())
+    }
+
+    /// The web tools they have, as far as their engine has them.
+    pub fn web(&self) -> Vec<Web> {
+        let there = self.settings.engine.web().iter().copied();
+        there.filter(|web| self.settings.web.contains(web)).collect()
+    }
+
     /// An engine for a job beside the chat, such as background review, in a folder of its own.
     pub fn engine_for(
         &self,
@@ -822,11 +940,23 @@ impl Profile {
         let cwd = scratch.join("work");
         fs::create_dir_all(&cwd)?;
         let model = self.settings.engine.model().cloned();
-        let agent = Agent { instructions, model, tools, long_cache: false, cwd, scratch };
+        let effort = self.effort();
+        let agent = Agent {
+            instructions,
+            model,
+            effort,
+            tools,
+            web: vec![],
+            long_cache: false,
+            keep: false,
+            resume: None,
+            cwd,
+            scratch,
+        };
         Ok((self.settings.engine.engine()?, agent))
     }
 
-    /// Gets ready for a new chat. `tools` gives the agent their tools, and `told` is what their
+    /// Gets ready for the current chat, or a new one. `tools` gives the agent their tools, and `told` is what their
     /// add-ons have to say, by name.
     pub fn open_chat(
         &self,
@@ -836,28 +966,41 @@ impl Profile {
     ) -> io::Result<Chat> {
         let run = home.run().join(self.id());
         let received = run.join("received");
-        if received.exists() {
+        let mut chats = Chats::load(&run)?;
+        let earlier = chats.current(&self.settings);
+        let earlier = earlier.map(|(chat, id)| (chat.to_owned(), id.to_owned()));
+        if earlier.is_none() && received.exists() {
             fs::remove_dir_all(&received)?;
         }
         fs::create_dir_all(&received)?;
         let cwd = run.join("work");
         fs::create_dir_all(&cwd)?;
-        let you = Config::load(home)?.you;
+        let config = Config::load(home)?;
         let agent = Agent {
-            instructions: instructions::write(self, &you, told)?,
+            instructions: instructions::write(self, &config, told)?,
             model: self.settings.engine.model().cloned(),
+            effort: self.effort(),
             // Even if there are none yet, because more can come during a chat.
             tools: Some(tools),
+            web: self.web(),
             long_cache: self.settings.cache == Cache::Long,
+            keep: self.settings.keeps_chats().is_some(),
+            resume: earlier.as_ref().map(|(_, id)| id.clone()),
             cwd,
-            scratch: run,
+            scratch: run.clone(),
         };
-        let transcript = match self.settings.transcripts {
-            true => Some(Transcript::create(&self.folder.join("transcripts"))?),
-            false => None,
+        let records = self.folder.join("transcripts");
+        let transcript = match earlier {
+            Some((chat, _)) => {
+                Some(Transcript::open(&files::child(&records, &format!("{chat}.jsonl"))?)?)
+            }
+            None if self.settings.transcripts => Some(Transcript::create(&records)?),
+            None => None,
         };
+        chats.now = transcript.as_ref().map(|transcript| transcript.name().into());
+        chats.save(&run)?;
         let engine = self.settings.engine.engine()?;
-        Ok(Chat { engine, agent, user: you.name, received, transcript })
+        Ok(Chat { engine, agent, user: config.you.name, received, transcript })
     }
 }
 
@@ -867,7 +1010,7 @@ pub struct Chat {
     pub agent: Agent,
     /// The user's name.
     pub user: Option<String>,
-    /// Files the user gives the agent. Cleared at the start of every chat.
+    /// Files the user gives the agent. Cleared at the start of every new chat.
     pub received: PathBuf,
     pub transcript: Option<Transcript>,
 }
@@ -906,6 +1049,7 @@ pub(crate) mod tests {
                 addon_settings: BTreeMap::new(),
                 skills: vec![],
                 tools_off: vec![],
+                web: vec![],
                 missed: Missed::Keep,
                 pronouns: Some("she/her".into()),
                 asleep: false,
@@ -913,6 +1057,7 @@ pub(crate) mod tests {
                 tell_time: false,
                 background_review: false,
                 can_edit_self: true,
+                effort: None,
                 engine: EngineSettings::Claude { model: None },
                 access: Access::default(),
                 heartbeat: None,
@@ -923,6 +1068,22 @@ pub(crate) mod tests {
             prompt: Changes::new(),
             picture: None,
         }
+    }
+
+    #[test]
+    fn the_web_is_off_until_its_turned_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut moth = Home::at(folder.path()).create(agent("Moth")).unwrap();
+        assert_eq!(moth.web(), []);
+        moth.change(Setting::Web(vec![Web::Open, Web::Search])).unwrap();
+        let mut moth = Home::at(folder.path()).open("moth").unwrap();
+        assert_eq!(moth.web(), [Web::Search, Web::Open]);
+        moth.settings.engine = EngineSettings::Codex { model: None };
+        assert_eq!(moth.web(), [Web::Search], "its search opens pages too");
+        moth.settings.engine = EngineSettings::Antigravity {};
+        assert_eq!(moth.web(), []);
+        moth.change(Setting::Web(vec![])).unwrap();
+        assert!(!fs::read_to_string(moth.folder.join("profile.toml")).unwrap().contains("web"));
     }
 
     #[test]
@@ -973,7 +1134,9 @@ pub(crate) mod tests {
             reach: Reach::Container,
             image: Some("fedora".into()),
             folders: vec!["/home/a b".into()],
+            own: moth.settings.access.own.clone(),
             shell: true,
+            projects: true,
             ask: Ask::Risky,
         };
         moth.change(Setting::Access(access.clone())).unwrap();
@@ -1036,6 +1199,10 @@ pub(crate) mod tests {
         new.settings.engine = provider.clone();
         let mut moth = home.create(new).unwrap();
         assert!(moth.change(Setting::Model(None)).is_err(), "a provider needs a model");
+        moth.change(Setting::Effort(Some("high".into()))).unwrap();
+        assert_eq!(home.open("moth").unwrap().effort().as_deref(), Some("high"));
+        moth.change(Setting::Effort(None)).unwrap();
+        assert!(!fs::read_to_string(moth.folder.join("profile.toml")).unwrap().contains("effort"));
         assert_eq!(moth.settings.engine, provider);
         assert_eq!(home.open("moth").unwrap().settings.engine, provider);
     }
@@ -1048,7 +1215,10 @@ pub(crate) mod tests {
         let made = home.create(agent("Little Moth")).unwrap();
         assert!(made.folder.ends_with("profiles/little-moth"));
         assert_eq!(home.agents().unwrap(), ["little-moth"]);
-        assert_eq!(home.open("little moth").unwrap().settings, agent("Little Moth").settings);
+        let mut settings = agent("Little Moth").settings;
+        settings.access.own = Some(made.own_folder());
+        assert_eq!(home.open("little moth").unwrap().settings, settings);
+        assert!(made.own_folder().is_dir());
         assert!(home.create(agent("little-moth")).is_err(), "never overwrites an agent");
         assert!(home.open("..").is_err());
     }
@@ -1065,6 +1235,7 @@ pub(crate) mod tests {
         assert_eq!((first.settings.name.as_str(), first.id().as_str()), ("New agent", "new-agent"));
 
         assert!(first.change(Setting::Name("moth".into())).is_err(), "that's someone else");
+        first.change(Setting::Name("Reed!".into())).unwrap();
         first.change(Setting::Name("Reed".into())).unwrap();
         assert_eq!(first.settings.up_to_them, [Own::Pronouns]);
         first.change(Setting::Pronouns(Some("xe/xem".into()))).unwrap();
@@ -1101,6 +1272,18 @@ pub(crate) mod tests {
         new.picture = Some(photo);
         let moth = home.create(new).unwrap();
         assert_eq!(moth.picture().unwrap(), Some(moth.folder.join("picture.jpeg")));
+
+        let drawing = folder.path().join("drawing.png");
+        fs::write(&drawing, "png").unwrap();
+        moth.change_picture(Some(&drawing)).unwrap();
+        let now = moth.folder.join("picture.png");
+        assert_eq!(moth.picture().unwrap(), Some(now.clone()), "the old one is gone");
+        moth.change_picture(Some(&now)).unwrap();
+        assert_eq!(fs::read(&now).unwrap(), b"png");
+        assert!(moth.change_picture(Some(&folder.path().join("Me.svg"))).is_err());
+        assert_eq!(moth.picture().unwrap(), Some(now), "one that can't be used changes nothing");
+        moth.change_picture(None).unwrap();
+        assert_eq!(moth.picture().unwrap(), None);
     }
 
     #[test]
@@ -1124,7 +1307,7 @@ pub(crate) mod tests {
         new.settings.can_edit_self = false;
         new.settings.transcripts = false;
         let profile = home.create(new).unwrap();
-        assert_eq!(files::list(&profile.folder).unwrap(), ["SOUL.md", "profile.toml"]);
+        assert_eq!(files::list(&profile.folder).unwrap(), ["SOUL.md", "profile.toml", "workspace"]);
         let chat = profile.open_chat(&home, tools(), &[]).unwrap();
         assert!(chat.transcript.is_none());
     }
@@ -1169,5 +1352,40 @@ pub(crate) mod tests {
         fs::write(&file, "green").unwrap();
         assert!(chat.give(&file).unwrap().ends_with("leaf.txt"));
         assert!(chat.give(&file).unwrap().ends_with("2-leaf.txt"));
+    }
+
+    #[test]
+    fn carries_on_with_the_last_chat_unless_it_was_left() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::at(folder.path().join("chameleon"));
+        let mut moth = home.create(agent("Moth")).unwrap();
+        let run = home.run().join("moth");
+        let mut first = moth.open_chat(&home, tools(), &[]).unwrap();
+        assert!(first.agent.keep && first.agent.resume.is_none());
+        let record = first.transcript.as_ref().unwrap().name().to_owned();
+        first.transcript.as_mut().unwrap().add("Robin", "hi", &[]).unwrap();
+        fs::write(first.received.join("a.txt"), "").unwrap();
+        let mut chats = Chats::load(&run).unwrap();
+        chats.keep(&record, "claude", "c1");
+        chats.save(&run).unwrap();
+
+        let again = moth.open_chat(&home, tools(), &[]).unwrap();
+        assert_eq!(again.agent.resume.as_deref(), Some("c1"));
+        assert_eq!(again.transcript.unwrap().name(), record);
+        assert!(again.received.join("a.txt").exists(), "they may still talk about it");
+
+        chats.now = None;
+        chats.save(&run).unwrap();
+        let new = moth.open_chat(&home, tools(), &[]).unwrap();
+        assert!(new.agent.resume.is_none() && !new.received.join("a.txt").exists());
+        let mut chats = Chats::load(&run).unwrap();
+        assert_ne!(chats.now, Some(record.clone()));
+
+        chats.now = Some(record);
+        chats.save(&run).unwrap();
+        moth.settings.engine = EngineSettings::Codex { model: None };
+        assert!(moth.open_chat(&home, tools(), &[]).unwrap().agent.resume.is_none());
+        moth.settings.transcripts = false;
+        assert!(!moth.open_chat(&home, tools(), &[]).unwrap().agent.keep);
     }
 }

@@ -1,7 +1,10 @@
 //! Codex, run as the user's own unmodified `codex` program through its app server.
 
 use crate::work::{Freedom, Work, short};
-use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
+use crate::{
+    Agent, Context, Event, Launch, Message, Protocol, Refused, Step, TOOL_SECONDS, Usage, Web,
+    count, text,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -53,7 +56,7 @@ pub fn work(work: &Work) -> Launch {
 }
 
 enum Kind {
-    /// A chat that Codex doesn't save, without Codex's own shell.
+    /// Without Codex's own shell.
     Agent(Agent),
     Work(Work),
 }
@@ -182,29 +185,58 @@ impl Protocol for Codex {
             (Some("item/started"), None) => match params["item"]["type"].as_str() {
                 // Otherwise it runs into the last one.
                 Some("agentMessage") => match std::mem::replace(&mut self.spoke, true) {
-                    true => Step::event(Event::Text("\n\n".into())),
+                    true => Step::event(Event::Break),
                     false => Step::default(),
                 },
                 Some("mcpToolCall") => {
                     self.spoke = false;
                     Step::event(Event::Tool(text(&params["item"]["tool"])))
                 }
-                Some(kind @ ("commandExecution" | "fileChange" | "webSearch")) => {
+                Some("webSearch") => {
+                    self.spoke = false;
+                    Step::event(Event::Tool("WebSearch".into()))
+                }
+                Some(kind @ ("commandExecution" | "fileChange")) => {
                     Step::event(Event::Tool(kind.into()))
                 }
                 _ => Step::default(),
             },
+            // What it's for is only known at the end.
+            (Some("item/completed"), None)
+                if self.folder().is_none() && params["item"]["type"] == "webSearch" =>
+            {
+                let item = &params["item"];
+                let page = item["action"]["url"].as_str().filter(|url| !url.is_empty());
+                let (tool, on) = match page {
+                    Some(url) => ("WebFetch", url.into()),
+                    None => ("WebSearch", text(&item["query"])),
+                };
+                Step::event(Event::Using { tool: tool.into(), on })
+            }
+            // One of these arrives for every request, and a reply can take several.
             (Some("thread/tokenUsage/updated"), None) => {
-                // One of these arrives for every request, and a reply can take several.
                 let last = &params["tokenUsage"]["last"];
+                let most = params["tokenUsage"]["modelContextWindow"].as_u64();
+                let context = Context::event(count(&last["totalTokens"]), most);
+                // An earlier chat starts by repeating the count for its last reply.
+                if params["turnId"] != *self.turn {
+                    return Step { send: vec![], events: context.into_iter().collect() };
+                }
                 self.usage.input += count(&last["inputTokens"]);
                 self.usage.cached += count(&last["cachedInputTokens"]);
                 self.usage.output += count(&last["outputTokens"]);
-                Step::event(Event::Usage(self.usage))
+                let usage = Event::Usage(self.usage);
+                Step { send: vec![], events: [usage].into_iter().chain(context).collect() }
             }
             // A final error also arrives in turn/completed.
             (Some("error"), None) if params["willRetry"] == true => {
                 Step::event(Event::Notice(reason(&params["error"]["message"])))
+            }
+            (Some("model/rerouted"), None) => {
+                let to = text(&params["toModel"]);
+                let model = text(&params["fromModel"]);
+                let refused = Refused { model, to: Some(to.clone()), why: None };
+                Step { send: vec![], events: vec![Event::Refused(refused), Event::Model(to)] }
             }
             (Some("turn/completed"), None) => {
                 let turn = &params["turn"];
@@ -219,11 +251,15 @@ impl Protocol for Codex {
                     }
                 }
                 self.forget_joining();
-                Step::event(match turn["status"].as_str() {
+                let end = match turn["status"].as_str() {
                     Some("completed") => Event::Done,
                     Some("interrupted") => Event::Failed("stopped".into()),
                     _ => Event::Failed(reason(&turn["error"]["message"])),
-                })
+                };
+                let why = turn["error"]["codexErrorInfo"].as_str();
+                let refused = matches!(why, Some("cyberPolicy" | "misalignmentPolicyViolation"));
+                let refused = refused.then(|| Event::Refused(Refused::default()));
+                Step { send: vec![], events: refused.into_iter().chain([end]).collect() }
             }
             _ => Step::default(),
         }
@@ -369,25 +405,41 @@ impl Codex {
                     server["default_tools_approval_mode"] = "approve".into();
                     servers["chameleon"] = server;
                 }
-                let mut config = json!({"mcp_servers": servers, "web_search": "disabled",
+                // Its search opens pages too.
+                let web = if agent.web.contains(&Web::Search) { "live" } else { "disabled" };
+                let mut config = json!({"mcp_servers": servers, "web_search": web,
                     "agents.enabled": false, "skills.include_instructions": false,
                     "include_permissions_instructions": false,
                     "include_collaboration_mode_instructions": false});
+                if let Some(effort) = &agent.effort {
+                    config["model_reasoning_effort"] = effort.clone().into();
+                }
                 for feature in TURNED_OFF {
                     config[format!("features.{feature}")] = false.into();
                 }
-                Step::send(json!({"id": START_THREAD, "method": "thread/start", "params": {
-                    "cwd": agent.cwd, "model": agent.model, "ephemeral": true,
+                let mut params = json!({"cwd": agent.cwd, "model": agent.model,
                     "sandbox": "read-only", "approvalPolicy": "never", "config": config,
                     // Instead of Codex's own, which say they're Codex and only for coding.
-                    "baseInstructions": agent.instructions}}))
+                    "baseInstructions": agent.instructions});
+                let method = match &agent.resume {
+                    Some(chat) => {
+                        params["threadId"] = chat.clone().into();
+                        params["excludeTurns"] = true.into();
+                        "thread/resume"
+                    }
+                    None => {
+                        params["ephemeral"] = (!agent.keep).into();
+                        "thread/start"
+                    }
+                };
+                Step::send(json!({"id": START_THREAD, "method": method, "params": params}))
             }
             Some(START_THREAD) => {
                 self.thread = text(&message["result"]["thread"]["id"]);
                 let model = message["result"]["model"].as_str();
                 let model = model.map(|model| Event::Model(model.into()));
-                let chat = self.folder().map(|_| Event::Chat(self.thread.clone()));
-                let events = model.into_iter().chain(chat).chain([Event::Ready]);
+                let chat = Event::Chat(self.thread.clone());
+                let events = model.into_iter().chain([chat, Event::Ready]);
                 Step { send: vec![], events: events.collect() }
             }
             _ => Step::default(),
@@ -419,8 +471,12 @@ mod tests {
         Codex::new(Agent {
             instructions: "Be brief.".into(),
             model: None,
+            effort: Some("high".into()),
             tools: None,
+            web: vec![],
             long_cache: true,
+            keep: true,
+            resume: None,
             cwd: "/tmp".into(),
             scratch: "/tmp".into(),
         })
@@ -435,13 +491,33 @@ mod tests {
         let theirs = json!({"config": {"mcp_servers": {"unity": {"command": "x"}}}});
         let step = codex.receive(&json!({"id": 2, "result": theirs}));
         let params = &step.send[0]["params"];
-        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(
+            (&params["sandbox"], &params["ephemeral"]),
+            (&json!("read-only"), &json!(false))
+        );
         assert_eq!(params["config"]["features.apps"], false);
+        assert_eq!(params["config"]["model_reasoning_effort"], "high");
         assert_eq!(params["config"]["mcp_servers"]["unity"]["enabled"], false);
         let step = codex
             .receive(&json!({"id": 3, "result": {"thread": {"id": "t1"}, "model": "gpt-6-luna"}}));
-        assert_eq!(step.events, [Event::Model("gpt-6-luna".into()), Event::Ready]);
+        let chat = Event::Chat("t1".into());
+        assert_eq!(step.events, [Event::Model("gpt-6-luna".into()), chat, Event::Ready]);
         assert_eq!(codex.prompt(&"hi".into()).send[0]["params"]["threadId"], "t1");
+    }
+
+    #[test]
+    fn says_when_safeguards_stop_it() {
+        let ends = |why: &str| {
+            let error = json!({"message": "no", "codexErrorInfo": why});
+            let turn = json!({"status": "failed", "error": error});
+            codex().receive(&json!({"method": "turn/completed", "params": {"turn": turn}})).events
+        };
+        let failed = Event::Failed("no".into());
+        assert_eq!(ends("cyberPolicy"), [Event::Refused(Refused::default()), failed.clone()]);
+        assert_eq!(ends("other"), [failed]);
+        let swapped = codex().receive(&json!({"method": "model/rerouted", "params":
+            {"fromModel": "big", "toModel": "small", "reason": "highRiskCyberActivity"}}));
+        assert_eq!(swapped.events[1], Event::Model("small".into()));
     }
 
     #[test]
@@ -455,14 +531,22 @@ mod tests {
     #[test]
     fn adds_up_every_request_in_a_reply() {
         let mut codex = codex();
-        let update = json!({"method": "thread/tokenUsage/updated", "params": {"tokenUsage":
+        let begin = json!({"method": "turn/started", "params": {"turn": {"id": "u1"}}});
+        let update = json!({"method": "thread/tokenUsage/updated", "params": {"turnId": "u1", "tokenUsage":
             {"last": {"inputTokens": 10, "cachedInputTokens": 4, "outputTokens": 1}}}});
+        assert!(codex.receive(&update).events.is_empty(), "it's from before");
+        codex.receive(&begin);
         codex.receive(&update);
         let total = Usage { input: 20, cached: 8, output: 2 };
         assert_eq!(codex.receive(&update).events, [Event::Usage(total)]);
         codex.prompt(&"next".into());
+        codex.receive(&begin);
         let one = Usage { input: 10, cached: 4, output: 1 };
         assert_eq!(codex.receive(&update).events, [Event::Usage(one)]);
+        let old = json!({"method": "thread/tokenUsage/updated", "params": {"turnId": "u0",
+            "tokenUsage": {"last": {"totalTokens": 9}, "modelContextWindow": 100}}});
+        let full = Event::Context(Context { used: 9, most: Some(100) });
+        assert_eq!(codex.receive(&old).events, [full], "the chat is as full as it was");
     }
 
     #[test]

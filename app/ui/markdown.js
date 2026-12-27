@@ -1,5 +1,6 @@
 // Turns an agent's text into elements. Never uses innerHTML, so nothing they write can run.
-import { make } from "./parts.js";
+import { icon } from "./icons.js";
+import { iconButton, make } from "./parts.js";
 
 const element = (tag, ...children) => make(tag, "", ...children);
 
@@ -41,8 +42,17 @@ function prose(text) {
   });
 }
 
+function code(text) {
+  const copy = iconButton("copy", "Copy", async () => {
+    await navigator.clipboard.writeText(text);
+    copy.replaceChildren(icon("check"));
+    setTimeout(() => copy.replaceChildren(icon("copy")), 1500);
+  });
+  return make("div", "code", element("pre", element("code", text)), copy);
+}
+
 export function markdown(text) {
   // Odd pieces are code. The last one can still be on its way.
   return text.split(/^```[^\n]*\n?/m).flatMap((piece, at) =>
-    at % 2 ? [element("pre", element("code", piece.replace(/\n$/, "")))] : prose(piece));
+    at % 2 ? [code(piece.replace(/\n$/, ""))] : prose(piece));
 }

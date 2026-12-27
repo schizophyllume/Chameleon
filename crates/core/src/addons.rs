@@ -1,9 +1,10 @@
 //! Add-ons, in `~/chameleon/addons/<addon>/`. docs/addons.md says how to make one.
 
-use crate::answers::Asked;
+use crate::answers::{Asked, Kind};
 use crate::files::{self, invalid};
 use crate::profile::Home;
 use crate::skills::Skill;
+use crate::wake::Pause;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -47,6 +48,12 @@ pub struct About {
     /// Whether the connector wants to know when a reply is on its way, to show it.
     #[serde(default)]
     pub shows_replying: bool,
+    /// Whether each thing they say is sent once it's whole, not all together at the end.
+    #[serde(default)]
+    pub replies_in_parts: bool,
+    /// Whether the connector passes questions to the user, and brings back a yes or no.
+    #[serde(default)]
+    pub takes_questions: bool,
     /// An MCP server.
     pub tools: Option<String>,
     /// Runs before each new chat. What it prints is part of what the agent is told.
@@ -66,6 +73,10 @@ pub struct Happening {
     pub about: Option<String>,
     /// Whether turning the add-on on suggests it.
     pub wakes: bool,
+    /// How much quiet that suggests waiting for.
+    pub settle: Option<Pause>,
+    /// A setting that has to have something picked, or not be "no", for it to happen at all.
+    pub needs: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -77,14 +88,20 @@ enum Written {
         about: Option<String>,
         #[serde(default)]
         wakes: bool,
+        settle: Option<Pause>,
+        needs: Option<String>,
     },
 }
 
 impl From<Written> for Happening {
     fn from(written: Written) -> Happening {
         match written {
-            Written::Name(on) => Happening { on, about: None, wakes: false },
-            Written::Whole { on, about, wakes } => Happening { on, about, wakes },
+            Written::Name(on) => {
+                Happening { on, about: None, wakes: false, settle: None, needs: None }
+            }
+            Written::Whole { on, about, wakes, settle, needs } => {
+                Happening { on, about, wakes, settle, needs }
+            }
         }
     }
 }
@@ -107,6 +124,25 @@ impl Addon {
             return Err(explain("it needs a name".into()));
         }
         about.settings.iter().try_for_each(Asked::check).map_err(explain)?;
+        let within =
+            about.settings.iter().flat_map(|asked| asked.within.iter().chain(&asked.needs));
+        let needed = about.events.iter().filter_map(|event| event.needs.as_ref());
+        if let Some(id) =
+            within.chain(needed).find(|id| about.settings.iter().all(|one| one.id != **id))
+        {
+            return Err(explain(format!("there's no setting \"{id}\"")));
+        }
+        for asked in &about.settings {
+            let part = match asked.kind {
+                Kind::People => "who",
+                Kind::Channels => "only",
+                _ => continue,
+            };
+            let is_it = |one: &Asked| one.id == part && one.within.as_ref() == Some(&asked.id);
+            if !about.settings.iter().any(is_it) {
+                return Err(explain(format!("\"{}\" needs a setting \"{part}\" in it", asked.id)));
+            }
+        }
         let id = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
         Ok(Addon { id, folder, about })
     }

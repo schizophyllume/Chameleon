@@ -1,15 +1,17 @@
 // The window: who's here, the open chat, and staying up to date. Everything else has its own file.
-import { Chat, fileName } from "./chat.js";
+import { openAgentSettings } from "./agent.js";
+import { Chat, fileName, given, pasted } from "./chat.js";
 import { fitPanels } from "./edges.js";
 import { icon } from "./icons.js";
+import { lookAtLimits } from "./limits.js";
 import { button, face, iconButton, invoke, make } from "./parts.js";
 import { pastChats } from "./past.js";
 import { drawPrograms } from "./programs.js";
 import { addProject, drawProject, drawProjects, isAsking, openLast, projectChat, setProjects, setTools } from "./projects.js";
 import { loadWords, refer, say, speakOf } from "./say.js";
 import { openSettings } from "./settings.js";
-import { clearSide, closeSetting, drawSide } from "./side.js";
-import { offerUpdates } from "./setup.js";
+import { clearSide, drawSide, stopChoosing } from "./side.js";
+import { offerRestart, offerUpdates } from "./setup.js";
 import { loadTheme } from "./theme.js";
 import { openWizard } from "./wizard.js";
 
@@ -108,6 +110,11 @@ function drawAgents() {
     const row = button("agent", () => choose(agent.id), picture, make("span", "", make("b", "", agent.name), make("small", "", words)));
     row.title = `${agent.name}: ${words}`;
     row.dataset.id = agent.id;
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      // What's wrong is in place of the chat.
+      agent.broken ? choose(agent.id) : editAgent(agent.id);
+    });
     row.setAttribute("aria-current", agent.id === current);
     return row;
   }));
@@ -138,9 +145,17 @@ const fresh = iconButton("fresh", "Start a new chat", async () => {
   draw();
   $("words").focus();
 });
-const past = iconButton("past", "Past chats", () => pastChats(find(current), problem));
+const reload = iconButton("update", "Reload tools, skills and add-ons", async () => {
+  reload.disabled = true;
+  await chat().do({ do: "reload" });
+  reload.disabled = false;
+});
+const past = iconButton("past", "Past chats", () => {
+  const talk = chat();
+  return pastChats(find(current), problem, (name) => talk.do({ do: "pick_up", chat: name }));
+});
 const panel = iconButton("panel", "Show or hide the side panel", () => showSide($("side").hidden));
-$("header-buttons").append(past, fresh, panel);
+$("header-buttons").append(past, reload, fresh, panel);
 
 const attach = iconButton("attach", "Give them a file", async () => {
   const talk = chat();
@@ -177,6 +192,26 @@ $("words").addEventListener("input", () => {
   grow();
   drawComposer();
 });
+const asAddress = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  Object.assign(reader, { onload: () => resolve(reader.result), onerror: () => reject(reader.error) });
+  reader.readAsDataURL(file);
+});
+$("words").addEventListener("paste", async ({ clipboardData }) => {
+  const talk = chat();
+  // Before anything's awaited, because it's emptied after.
+  const pictures = [...clipboardData.files].filter((file) => file.type.startsWith("image/")).map(asAddress);
+  try {
+    for (const picture of await Promise.all(pictures)) {
+      const file = await invoke("keep_pasted", { data: picture });
+      pasted.set(file, picture);
+      talk.files.push(file);
+      draw();
+    }
+  } catch (error) {
+    problem(error);
+  }
+});
 $("words").addEventListener("keydown", (event) => {
   // Enter also finishes a word in Japanese, Chinese and Korean typing.
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
@@ -199,14 +234,14 @@ function drawComposer() {
 
 function drawFiles() {
   $("files").replaceChildren(...(chat()?.files ?? []).map((file, at) =>
-    make("li", "given", icon("file"), fileName(file), iconButton("close", `Don't give ${fileName(file)}`, () => {
+    given("li", file, iconButton("close", pasted.has(file) ? "Don't give this picture" : `Don't give ${fileName(file)}`, () => {
       chat().files.splice(at, 1);
       draw();
     }))));
 }
 
 function drawChat() {
-  fresh.hidden = past.hidden = tab === "projects";
+  fresh.hidden = past.hidden = reload.hidden = tab === "projects";
   if (tab === "projects") {
     $("header-buttons").hidden = !chat();
     return drawProject();
@@ -215,7 +250,7 @@ function drawChat() {
   const usable = Boolean(agent) && !agent.broken;
   $("composer").hidden = !usable || agent.asleep;
   $("header-buttons").hidden = !usable;
-  fresh.hidden = Boolean(agent?.asleep);
+  fresh.hidden = reload.hidden = Boolean(agent?.asleep);
   $("sleeping").hidden = !usable || !agent.asleep || Boolean(agent.status);
   $("header-face").replaceChildren(...(agent ? [face(agent.name, pictures.get(agent.id))] : []));
   $("name").textContent = agent?.name ?? "";
@@ -228,15 +263,29 @@ function drawChat() {
   $("words").placeholder = `Message ${agent.name}`;
   // They can choose these while the chat is open.
   Object.assign(chat(), { name: agent.name, pronouns: agent.pronouns });
-  // Behind the wizard, it's about someone else.
-  if (!$("home").hidden) speakOf(agent.pronouns);
+  // Behind the wizard or the settings, it's about someone else.
+  if (!$("home").hidden && !$("settings").open) speakOf(agent.pronouns);
   attach.title = refer("Give them a file");
   attach.setAttribute("aria-label", attach.title);
   chat().open(pictures.get(agent.id));
-  drawSide(agent, chat().usage, async () => {
-    await look();
-    // Even if nothing changed, the setting they had open should close.
-    draw();
+  drawSide(agent, chat(), (section) => editAgent(agent.id, section));
+}
+
+function editAgent(id, section = "who") {
+  const picture = () => pictures.get(id);
+  openAgentSettings(() => find(id), section, {
+    picture,
+    async repicture() {
+      pictures.delete(id);
+      await loadPicture(id);
+      draw();
+    },
+    async saved() {
+      await look();
+      draw();
+      // The one that opened it was drawn again since.
+      if (document.activeElement === document.body) $("side").querySelector(`[data-setting="${section}"]`)?.focus();
+    },
   });
 }
 
@@ -261,7 +310,7 @@ $("sleeping").append(wakeButton);
 /** Before showing another chat. */
 function leave() {
   if (chat()) chat().draft = $("words").value;
-  closeSetting();
+  stopChoosing();
 }
 
 /** Shows the chat that's now open. */
@@ -306,11 +355,13 @@ async function tell(id, text) {
   if (text) await chat().send(text, []);
 }
 addEventListener("open-agent", async ({ detail: { id, say } }) => {
+  $("settings").close();
   await look();
   await tell(id, say);
 });
 
 addEventListener("agent-deleted", async ({ detail: id }) => {
+  $("settings").close();
   // Someone new can have the same name.
   chats.delete(id);
   pictures.delete(id);
@@ -380,6 +431,7 @@ async function look() {
     // Whoever's asleep goes last.
     agents.sort((a, b) => a.asleep - b.asleep);
     if (running && !was) $("banner").hidden = true;
+    offerRestart($("updates"), overview.updated);
     if (!running && was) problem("Chameleon stopped, so nobody can answer.");
     hasProjects = setProjects(overview.projects);
     if (!hasProjects && tab === "projects") {
@@ -393,6 +445,8 @@ async function look() {
       current = undefined;
       if (agents.length && tab === "agents") await choose(agents[0].id);
     }
+    const coders = (overview.projects?.Ok ?? []).flatMap(({ sessions }) => sessions.map(({ how }) => how.engine));
+    lookAtLimits([...agents.filter((agent) => !agent.asleep).map((agent) => agent.kind), ...coders], running);
     // Only when something changed, so selecting text and screen readers aren't disturbed.
     const now = JSON.stringify(overview);
     if (now !== seen) draw();
@@ -413,3 +467,12 @@ drawNavEnd();
 await start();
 if (wrongTheme ?? wrongWords) problem(wrongTheme ?? wrongWords);
 setInterval(refresh, 1500);
+
+// Pressing on selected text would drag it away, and drop a copy, instead of selecting.
+addEventListener("mousedown", ({ target, button, shiftKey }) => {
+  if (button || shiftKey || !target.matches?.("input, textarea")) return;
+  const { selectionStart, selectionEnd, scrollTop, scrollLeft } = target;
+  if (selectionStart === selectionEnd) return;
+  target.setSelectionRange(selectionEnd, selectionEnd);
+  Object.assign(target, { scrollTop, scrollLeft });
+}, true);

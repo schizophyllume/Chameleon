@@ -14,6 +14,8 @@ const COMMANDS: &str = "\
 /give FILE  give them a file
 /stop       stop what they're doing
 /new        start a new chat
+/reload     start their add-ons again and look for new tools and skills
+/ask        ask about each thing again
 /quit       leave (they keep running)";
 
 pub async fn run(home: &Home, name: &str, say: Vec<String>) -> Result<()> {
@@ -62,7 +64,7 @@ impl Talk {
                 // There's nobody to ask.
                 while let Some(ask) = self.asks.pop_front() {
                     println!("[no: --say can't answer questions]");
-                    self.connection.send(&Do::Answer { ask, allow: false }).await?;
+                    self.connection.send(&Do::Answer { ask, allow: false, all: false }).await?;
                 }
             }
         }
@@ -90,9 +92,10 @@ impl Talk {
                     if let Some(ask) = self.asks.front().copied()
                         && !line.starts_with('/')
                     {
-                        let allow = match line.to_lowercase().as_str() {
-                            "y" | "yes" => true,
-                            "n" | "no" => false,
+                        let (allow, all) = match line.to_lowercase().as_str() {
+                            "y" | "yes" => (true, false),
+                            "all" => (true, true),
+                            "n" | "no" => (false, false),
                             _ => {
                                 print!("yes or no? ");
                                 stdout().flush()?;
@@ -100,7 +103,7 @@ impl Talk {
                             }
                         };
                         self.asks.pop_front();
-                        self.connection.send(&Do::Answer { ask, allow }).await?;
+                        self.connection.send(&Do::Answer { ask, allow, all }).await?;
                         continue;
                     }
                     match line {
@@ -110,6 +113,11 @@ impl Talk {
                         "/new" => {
                             self.connection.send(&Do::Fresh).await?;
                             println!("[the next message starts a new chat]");
+                            self.prompt()?;
+                        }
+                        "/reload" => self.connection.send(&Do::Reload).await?,
+                        "/ask" => {
+                            self.connection.send(&Do::AskAgain).await?;
                             self.prompt()?;
                         }
                         _ if line.starts_with("/give ") => {
@@ -164,18 +172,23 @@ impl Talk {
                 print!("{}: ", self.name);
             }
             Update::Text { text } => print!("{text}"),
-            Update::Tool { name, .. } => {
+            Update::Tool { name, on } if on.is_empty() => {
                 println!("\n[using {}]", name.trim_start_matches("mcp__chameleon__"));
             }
+            Update::Tool { on, .. } => println!("[on {on}]"),
             Update::Note { text } => println!("\n[{text}]"),
+            Update::PickedUp => println!("\n[you're in an earlier chat now]"),
             Update::Usage { input, cached, output } => {
                 let usage = format!("[{input} tokens in, {cached} of them cached, {output} out]");
                 self.usage = Some(usage);
             }
-            Update::Ask { ask, what, why } => {
+            Update::Ask { ask, what, why, all } => {
                 self.asks.push_back(ask);
                 let why = why.map(|why| format!("\nRisky: {why}")).unwrap_or_default();
-                print!("\n{} wants to {}{why}\nyes or no? ", self.name, what.trim_end());
+                let all = all
+                    .map(|all| format!(", or all for all {all} in this chat"))
+                    .unwrap_or_default();
+                print!("\n{} wants to {}{why}\nyes or no{all}? ", self.name, what.trim_end());
             }
             Update::Answered { ask, allowed } => {
                 // Still here if it was answered somewhere else, or not at all.

@@ -1,8 +1,9 @@
 //! Old chats from other apps. Knows exports from ChatGPT, Claude, Hermes and Discord, what Claude
-//! Code and Codex save, and most JSON where each message has a sender and some text. Plain text
+//! Code, Codex and Hermes save, and most JSON where each message has a sender and some text. Plain text
 //! comes in as it is.
 
 use crate::files::{self, invalid};
+use crate::hermes;
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -39,6 +40,22 @@ struct Found {
     said: Vec<Said>,
 }
 
+impl From<hermes::Session> for Found {
+    fn from(session: hermes::Session) -> Found {
+        let time = |seconds: f64| Timestamp::from_millisecond((seconds * 1000.0) as i64).ok();
+        let said = session.said.into_iter().filter_map(|one| {
+            let text = words(&one.content);
+            let who = match one.who {
+                hermes::Who::User => Who::User,
+                hermes::Who::Agent => Who::Agent,
+                hermes::Who::Named(name) => Who::Named(name),
+            };
+            (!text.is_empty()).then(|| Said { who, text, time: one.time.and_then(time) })
+        });
+        Found { title: session.title, started: time(session.started), said: said.collect() }
+    }
+}
+
 /// What apps put in a chat that nobody said.
 const NOBODY: [&str; 7] = [
     "<system-reminder>",
@@ -55,6 +72,11 @@ pub fn find(path: &Path) -> io::Result<Vec<Chat>> {
     let mut all = vec![];
     if !path.is_dir() {
         read(path, &mut all)?;
+        return Ok(all);
+    }
+    // The rest of a Hermes profile is settings, skills and logs.
+    if hermes::is_profile(path) {
+        read(&path.join(hermes::DATABASE), &mut all)?;
         return Ok(all);
     }
     for name in files::list(path)? {
@@ -95,6 +117,7 @@ fn read(path: &Path, all: &mut Vec<Chat>) -> io::Result<()> {
                 }
             }
         }
+        "db" => pile.whole = hermes::sessions(path)?.into_iter().map(Found::from).collect(),
         "md" | "txt" => {
             let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
             let who = || Who::Named("text".into());
@@ -423,6 +446,19 @@ mod tests {
         assert_eq!(text[0].day().to_string(), "2023-04-05");
         assert_eq!(say(&text[0]), "text: First.\n\ntext: Second.");
         assert!(found("settings.json", "{\"theme\": \"dark\"}").is_empty());
+    }
+
+    #[test]
+    fn reads_a_hermes_profile() {
+        let folder = tempfile::tempdir().unwrap();
+        hermes::tests::profile(folder.path());
+        fs::write(folder.path().join("SOUL.md"), "Not a chat.").unwrap();
+        let chats = find(folder.path()).unwrap();
+        assert_eq!((chats.len(), chats[0].title.as_str()), (1, "discord: Moss"));
+        assert_eq!(chats[0].started.as_millisecond(), 1770000000500);
+        let said = "Robin: hi\n\nyou\n\nMoth: Hello.\n\nRobin: wait!";
+        assert!(say(&chats[0]).starts_with(said), "{}", say(&chats[0]));
+        assert!(say(&chats[0]).contains("Robin: look"));
     }
 
     #[test]

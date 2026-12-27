@@ -2,8 +2,9 @@
 import { Chat, fileName } from "./chat.js";
 import { icon } from "./icons.js";
 import { button, choices, iconButton, invoke, make, modelChoices } from "./parts.js";
+import { say } from "./say.js";
 import { setUp } from "./setup.js";
-import { askInBox, tokensCard } from "./side.js";
+import { askInBox, contextCard, tokensCard } from "./side.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,12 +43,14 @@ class NewSession extends Chat {
     if (this.hello.childElementCount) return;
     this.hello.className = "hello setup";
     const body = make("div", "stack");
+    const save = () => invoke("change_project", { project: this.project, how: this.how }).catch(tools.problem);
     const draw = () => {
       const { engine } = this.how;
       const chips = make("div", "chips", ...Object.entries(CODERS).map(([id, [name, picture]]) => {
         const chip = button("chip", () => {
           const freedom = FREEDOMS[this.how.freedom][id] ? this.how.freedom : "edit";
           this.how = { engine: id, freedom };
+          save();
           this.name = name;
           draw();
           body.querySelector('.chip[aria-pressed="true"]').focus();
@@ -71,6 +74,7 @@ class NewSession extends Chat {
           load: () => load, chosen: this.how.model,
           pick: ({ id, name }) => {
             this.how.model = id || undefined;
+            save();
             sayModel(name ?? id);
           },
         }));
@@ -79,8 +83,11 @@ class NewSession extends Chat {
         requestAnimationFrame(() => summary.scrollIntoView({ block: "start" }));
       });
       body.replaceChildren(chips, needs, choices({
-        items: freedoms(engine), chosen: this.how.freedom, label: "What they can do", pick: ({ id }) => (this.how.freedom = id),
-      }), model);
+        items: freedoms(engine), chosen: this.how.freedom, label: "What they can do", pick: ({ id }) => {
+          this.how.freedom = id;
+          save();
+        },
+      }), model, make("small", "", say("Saved for new sessions here, including ones your agents start.")));
     };
     draw();
     this.hello.replaceChildren(body);
@@ -206,12 +213,13 @@ export function drawProject() {
   }
   $("words").placeholder = it ? `Message ${chat.name}` : "What should they do?";
   chat.open();
-  drawAbout(here, it, chat.usage);
+  drawAbout(here, it, chat);
 }
 
 /** What the side panel was last drawn from, and what was drawn. The agents tab shares the panel. */
 let drawn = {};
-function drawAbout(here, it, usage) {
+function drawAbout(here, it, chat) {
+  const usage = chat?.usage;
   const now = JSON.stringify([here?.id, it, usage]);
   if (now === drawn.from && drawn.card && drawn.card === $("side").lastElementChild) return;
   if (!here) return $("side").replaceChildren();
@@ -227,12 +235,15 @@ function drawAbout(here, it, usage) {
     rows.append(
       fact("model", "Model", it.status?.model ?? model ?? "Its usual one", CODERS[engine][0], () => changeModel(here, it)),
       fact(free.icon, "Can do", free.name, `${CODERS[engine][0]} holds them to it`, () => changeFreedom(here, it)));
+    // Antigravity doesn't say how full the chat is.
+    if (it.status && engine !== "antigravity") cards.push(contextCard(it.status.context));
     if (it.status) cards.push(tokensCard(it.status.tokens, usage));
   }
   rows.append(fact("folder", "Folder", here.name, here.folder));
   cards.push(it
     ? button("row manage", () => sureToDrop(here, it), icon("remove"), make("b", "", "Delete this session"), icon("next"))
     : button("row manage", () => sureToDrop(here), icon("remove"), make("b", "", "Take this project away"), icon("next")));
+  if (it?.status?.allowed?.length) cards.unshift(make("div", "card rows", chat.allowed(it.status.allowed)));
   if (it?.status?.problem) cards.unshift(make("div", "card warning", icon("problem"), make("p", "", it.status.problem)));
   $("side").replaceChildren(...cards);
   drawn = { from: now, card: cards.at(-1) };

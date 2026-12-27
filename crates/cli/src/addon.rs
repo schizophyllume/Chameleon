@@ -2,10 +2,11 @@
 
 use crate::setup::{ask, choose, optional, yes_or_no};
 use crate::{Result, words};
+use chameleon_core::addons::Addon;
 use chameleon_core::answers::{Answer, Answers, Asked, Kind};
 use chameleon_core::profile::{Home, Setting};
 use chameleon_core::wake::Rule;
-use chameleon_daemon::addons::{Whose, set_up};
+use chameleon_daemon::addons::{Reason, Whose, set_up};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -21,10 +22,18 @@ pub async fn turn_on(home: &Home, agent: &str, id: &str) -> Result<()> {
     let mut new = Answers::new();
     let whose = Whose::new(home, &agent, &addon);
     let mut options = Value::Null;
-    let picks = addon.about.settings.iter().filter(|asked| asked.kind == Kind::Pick);
-    let others = addon.about.settings.iter().filter(|asked| asked.kind != Kind::Pick);
-    // What there is to pick from depends on the rest.
-    for asked in others.chain(picks) {
+    let is_pick = |asked: &&Asked| matches!(asked.kind, Kind::Pick | Kind::Channels);
+    let is_list = |asked: &&Asked| asked.kind == Kind::People || is_people(&addon, asked);
+    let mut all: Vec<_> = addon.about.settings.iter().collect();
+    // What there is to pick from depends on the rest, and who depends on whether there's a list.
+    all.sort_by_key(|asked| (is_pick(asked), asked.kind == Kind::People));
+    for asked in all {
+        let has_lists = |asked: &Asked| asked.choices.iter().any(|one| one.id == "list");
+        let uses_it = new.values().any(|answer| *answer == Answer::One("list".into()));
+        if is_list(&asked) && !uses_it && addon.about.settings.iter().any(has_lists) {
+            new.insert(asked.id.clone(), Answer::One(String::new()));
+            continue;
+        }
         println!();
         for (at, step) in asked.steps.iter().enumerate() {
             println!("  {}. {step}", at + 1);
@@ -38,13 +47,13 @@ pub async fn turn_on(home: &Home, agent: &str, id: &str) -> Result<()> {
                 if old.contains_key(&asked.id) && !yes_or_no("Sign in again?", false)? {
                     continue;
                 }
-                let said = say(set_up_with(&whose, &addon, Some(&asked.id)).await?);
+                let said = say(set_up_with(&whose, &addon, Reason::SignIn(&asked.id)).await?);
                 let found = said.iter().find_map(|said| said["answer"][&asked.id].as_str());
                 Some(Answer::One(found.ok_or("it didn't sign in")?.into()))
             }
-            Kind::Pick => {
+            Kind::Pick | Kind::Channels => {
                 if options.is_null() {
-                    let said = say(set_up_with(&whose, &addon, None).await?);
+                    let said = say(set_up_with(&whose, &addon, Reason::Check).await?);
                     let found = said.into_iter().find(|said| said["options"].is_object());
                     options = found.map(|mut said| said["options"].take()).unwrap_or_default();
                 }
@@ -58,6 +67,16 @@ pub async fn turn_on(home: &Home, agent: &str, id: &str) -> Result<()> {
                 let typed = rpassword::prompt_password(format!("Their {} (hidden): ", asked.name))?;
                 Some(Answer::One(typed))
             }
+            Kind::You => {
+                if let Some(about) = &asked.about {
+                    println!("  {about}");
+                }
+                optional(&format!("{}? Press Enter to leave it.", asked.name))?.map(Answer::One)
+            }
+            Kind::People => {
+                let question = "IDs with commas between them, or Enter for none.";
+                optional(&format!("{}? {question}", asked.name))?.map(Answer::One)
+            }
             Kind::Text if old.contains_key(&asked.id) => {
                 optional(&format!("The {}? Press Enter to keep it.", asked.name))?.map(Answer::One)
             }
@@ -66,14 +85,15 @@ pub async fn turn_on(home: &Home, agent: &str, id: &str) -> Result<()> {
         new.extend(answer.map(|answer| (asked.id.clone(), answer)));
     }
     agent.answer(&addon, new)?;
+    let answers = agent.answers(id);
     let mut rules = agent.settings.wake.clone();
     for event in &addon.about.events {
-        if rules.iter().any(|rule| rule.covers(&event.on)) {
+        if rules.iter().any(|rule| rule.covers(&event.on)) || addon.is_off(event, &answers) {
             continue;
         }
         let what = event.about.as_ref().unwrap_or(&event.on);
         if yes_or_no(&format!("Wake them for this? {what}"), event.wakes)? {
-            rules.push(Rule::new(&event.on));
+            rules.push(Rule { settle: event.settle, ..Rule::new(&event.on) });
         }
     }
     agent.change(Setting::Wake(rules))?;
@@ -86,12 +106,14 @@ pub async fn turn_on(home: &Home, agent: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether it's a list inside a `people` setting, such as roles.
+fn is_people(addon: &Addon, asked: &Asked) -> bool {
+    let is_it = |one: &Asked| one.kind == Kind::People && asked.within.as_ref() == Some(&one.id);
+    asked.kind == Kind::Pick && addon.about.settings.iter().any(is_it)
+}
+
 /// Runs its setup, showing an address to open as soon as there is one.
-async fn set_up_with(
-    whose: &Whose,
-    addon: &chameleon_core::addons::Addon,
-    sign_in: Option<&str>,
-) -> Result<Vec<Value>> {
+async fn set_up_with(whose: &Whose, addon: &Addon, reason: Reason<'_>) -> Result<Vec<Value>> {
     let (tell, mut told) = mpsc::unbounded_channel::<Value>();
     let listen = async {
         let mut all = vec![];
@@ -103,7 +125,7 @@ async fn set_up_with(
         }
         all
     };
-    let (done, said) = tokio::join!(set_up(whose, addon, sign_in, tell), listen);
+    let (done, said) = tokio::join!(set_up(whose, addon, reason, tell), listen);
     done?;
     Ok(said)
 }
@@ -125,6 +147,13 @@ fn say(said: Vec<Value>) -> Vec<Value> {
 fn pick(asked: &Asked, options: &Value) -> Result<Answer> {
     let options = options.as_array().cloned().unwrap_or_default();
     println!("{}", asked.name);
+    match (asked.kind, &asked.about) {
+        (Kind::Channels, _) => {
+            println!("  Where they hear everything: numbers, or \"all\". Elsewhere, only mentions.")
+        }
+        (_, Some(about)) => println!("  {about}"),
+        _ => {}
+    }
     for (at, option) in options.iter().enumerate() {
         let text = |key: &str| option[key].as_str().unwrap_or_default();
         println!("  {}. {} {}", at + 1, text("name"), text("group"));
@@ -135,6 +164,9 @@ fn pick(asked: &Asked, options: &Value) -> Result<Answer> {
     }
     let chosen = optional("Numbers with commas between them, or Enter for none.")?;
     let chosen = chosen.unwrap_or_default();
+    if asked.kind == Kind::Channels && chosen.trim() == "all" {
+        return Ok(Answer::Many(vec!["all".into()]));
+    }
     let numbers = chosen.split(',').filter_map(|one| one.trim().parse::<usize>().ok());
     let ids = numbers.filter_map(|at| options.get(at.checked_sub(1)?)?["id"].as_str());
     Ok(Answer::Many(ids.map(String::from).collect()))

@@ -92,8 +92,11 @@ pub fn run(home: &Home) -> Result<()> {
         1 => MemoryStyle::File,
         _ => MemoryStyle::None,
     };
-    let transcripts =
-        yes_or_no("\nKeep a full record of every chat? They can look back through it.", true)?;
+    let transcripts = yes_or_no(
+        "\nKeep a full record of every chat? They can look back through it, and chats carry on \
+             after a restart.",
+        true,
+    )?;
     let private_transcripts =
         transcripts && yes_or_no("Keep that record from them, so only you can look back?", false)?;
     let background_review = transcripts
@@ -107,7 +110,7 @@ pub fn run(home: &Home) -> Result<()> {
         "Give them a keepsakes folder, for pictures and moments they want to keep?",
         true,
     )?;
-    let access = access()?;
+    let access = access(Config::load(home)?.projects)?;
     if access.shell && access.reach == Reach::Container {
         get_ready(home, Part::Container)?;
     }
@@ -128,6 +131,7 @@ pub fn run(home: &Home) -> Result<()> {
         addon_settings: Default::default(),
         skills: vec![],
         tools_off: vec![],
+        web: vec![],
         missed: Default::default(),
         pronouns,
         asleep: false,
@@ -135,6 +139,7 @@ pub fn run(home: &Home) -> Result<()> {
         tell_time: false,
         background_review,
         can_edit_self,
+        effort: None,
         engine,
         access,
         heartbeat,
@@ -156,7 +161,8 @@ pub fn run(home: &Home) -> Result<()> {
     Ok(())
 }
 
-fn access() -> Result<Access> {
+/// `projects` is whether the user has any use for them.
+fn access(projects: bool) -> Result<Access> {
     let mut access = Access::default();
     let container = match chameleon_daemon::container::runtime() {
         Some(_) => "",
@@ -190,6 +196,12 @@ fn access() -> Result<Access> {
         }
     }
     access.shell = yes_or_no("Can they run commands?", true)?;
+    access.projects = projects
+        && yes_or_no(
+            "Can they start and steer sessions in your projects? Those go by each project's own \
+             permissions, not what you pick here.",
+            false,
+        )?;
     access.ask = Ask::Never;
     if access.any() {
         access.ask = match choose(

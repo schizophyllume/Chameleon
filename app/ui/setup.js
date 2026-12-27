@@ -106,3 +106,23 @@ export function offerUpdates(place, kinds) {
     });
   }
 }
+
+/** Offers to start again once Chameleon itself was updated. */
+export function offerRestart(place, updated) {
+  const shown = place.querySelector("[data-part=chameleon]");
+  if (!updated || shown) return updated || shown?.remove();
+  const banner = make("div", "offer");
+  banner.dataset.part = "chameleon";
+  const words = make("p", "", make("b", "", "Chameleon was updated."), " Restarting ends any chats that are going.");
+  const go = button("main", async () => {
+    go.disabled = true;
+    try {
+      await invoke("restart");
+    } catch (error) {
+      words.append(make("span", "wrong", ` ${error}`));
+      go.disabled = false;
+    }
+  }, "Restart");
+  banner.append(icon("update"), words, go);
+  place.append(banner);
+}

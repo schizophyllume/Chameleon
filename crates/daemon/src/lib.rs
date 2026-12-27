@@ -6,6 +6,8 @@ pub mod addons;
 mod agent;
 mod check;
 pub mod container;
+mod door;
+mod drive;
 mod edits;
 pub mod install;
 mod judge;
@@ -24,6 +26,17 @@ mod work;
 pub use programs::{running, services};
 pub use server::run;
 pub use socket::{Connection, ask, connect, status};
+
+/// Never in a test: an engine is real, costs money, and runs this program again for its tools.
+pub(crate) async fn start_engine(
+    launch: chameleon_engine::Launch,
+    protocol: Box<dyn chameleon_engine::Protocol>,
+) -> std::io::Result<chameleon_engine::Session> {
+    if cfg!(test) {
+        return Err(std::io::Error::other("tests don't start engines"));
+    }
+    chameleon_engine::Session::start(launch, protocol).await
+}
 
 pub(crate) fn now() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);

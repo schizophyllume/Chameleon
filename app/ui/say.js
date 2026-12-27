@@ -2,7 +2,7 @@
 // ~/chameleon/config.toml, and the agent's pronouns.
 import { invoke } from "./parts.js";
 
-export const chosen = { agent: "agent", agents: "agents" };
+export const chosen = { agent: "agent", agents: "agents", user: "user" };
 
 export async function loadWords() {
   Object.assign(chosen, await invoke("their_words"));
@@ -31,7 +31,9 @@ const PRONOUNS = {
 /** What each verb after "they" turns into. One that isn't here stays the same, so add any that a new sentence needs. */
 const VERBS = {
   are: "is", "aren't": "isn't", have: "has", "haven't": "hasn't", do: "does", "don't": "doesn't",
-  choose: "chooses", hear: "hears", keep: "keeps", need: "needs", read: "reads", run: "runs", search: "searches", see: "sees", want: "wants",
+  ask: "asks", call: "calls", choose: "chooses", go: "goes", hear: "hears", keep: "keeps", know: "knows", leave: "leaves", like: "likes",
+  listen: "listens", make: "makes", mention: "mentions", need: "needs", open: "opens", read: "reads", remember: "remembers", run: "runs", say: "says",
+  search: "searches", see: "sees", show: "shows", stay: "stays", touch: "touches", want: "wants", write: "writes",
 };
 
 /** The five forms, or null for "they". */

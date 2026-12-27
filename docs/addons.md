@@ -11,6 +11,8 @@ events = ["doorbell.rang"]     # what it can wake an agent for, see Connectors
 connector = "python3 watch.py" # keeps running: prints events, reads replies
 tools = "python3 tools.py"     # an MCP server, over stdin and stdout
 shows_replying = false         # see Connectors
+replies_in_parts = false       # see Connectors
+takes_questions = false        # see Connectors
 start = "python3 recall.py"    # runs before each new chat; the agent is told what it prints
 after = "python3 save.py"      # runs after each reply, and reads it
 setup = "python3 setup.py"     # checks the settings, see Settings
@@ -29,6 +31,7 @@ In the add-on's folder, with bash (PowerShell on Windows), **as the user, with e
 - `CHAMELEON_AGENT`: the agent's ID
 - `CHAMELEON_DATA`: a folder to keep this agent's data in. Never write in the add-on's own folder.
 - `CHAMELEON_MEMORY`: the agent's memory folder
+- `CHAMELEON_USER_WORD`: what to call the user when you tell the agent about them. Usually `user`.
 - `SETTING_...`: what the user answered, see Settings
 
 What they print to stderr goes to `~/chameleon/run/AGENT/ADDON.log`. If a command fails, the user sees the last line.
@@ -59,6 +62,21 @@ choices = [{ id = "ding", name = "Ding" }, { id = "dong", name = "Dong" }]
 | `sign-in` | a button that runs `setup`; what it gets is a secret |
 | `choice` | one of `choices` |
 | `pick` | any number of the options `setup` finds, one on each line |
+| `you` | the user's own ID there, filled in if `setup` finds it |
+| `people` | who can reach them: anyone, only the user, or an allow list. The user can search by name, see below |
+| `channels` | the options they hear everything in. Elsewhere, they only hear mentions. `all` is every one of them, except any with a `-` in front, such as `-123` |
+
+These work with any of them:
+```toml
+more = true      # goes under More, for what most people never change
+needs = "bots"   # only shown if that setting has something picked, or isn't "no"
+in = "people"    # shown as part of that setting, see below
+```
+A `people` setting holds the IDs in the allow list, with commas between. In it goes a `choice` called `who`, with `anyone`, `you` and `list`, and any `pick`s for other lists, such as roles.
+
+A `channels` setting has a `pick` in it called `only`, for the only channels they have (it's `none` if there are none). It can also have one called `servers`, for the only servers, and any `choice`, such as DMs. If that has `list` or `you` in it, they mean the same list and the user. An option for a channel says which server it's in with `"in": "the server's ID"`.
+
+Your add-on has to go by all of these itself.
 
 Agents aren't shown secrets, but one who can run commands as the user could get at the keyring.
 
@@ -70,7 +88,9 @@ Agents aren't shown secrets, but one who can run commands as the user could get 
 {"options": {"doors": [{"id": "1", "name": "Front", "group": "Home"}]}}
 {"you": {"id": "42", "name": "Robin"}}
 ```
-`you` is who the user is there, as in `from`. With it, they can choose that only they wake the agent.
+`you` is who the user is there, as in `from`.
+
+For a `people` setting, `setup` also runs with what the user types as `SEARCH`. It prints who it found, as `options` for that setting, and nothing else. The rest of the time, those `options` are only for naming the IDs that are already picked.
 
 When a `sign-in` button is pressed, `SIGN_IN` is that setting's ID and it has ten minutes. It prints an address for the user to open, waits, then prints the login:
 ```json
@@ -89,15 +109,26 @@ With `reply_to`, the agent's reply comes back on stdin. Without it, only the use
 ```json
 {"text": "Coming!", "to": {"door": "front"}}
 ```
-A reply of `[silent]` never reaches you. With `shows_replying = true` in `addon.toml`, you also hear when a reply is on its way and when it isn't any more, for something like "typing...":
+A `[silent]` never reaches you, on its own or after something else. With `replies_in_parts = true` in `addon.toml`, each thing the agent says comes as soon as it's whole, such as before they use a tool. Otherwise it comes all together at the end. With `shows_replying = true`, you also hear when a reply is on its way and when it isn't any more, for something like "typing...":
 ```json
 {"replying": true, "to": {"door": "front"}}
 ```
+A message with `"note": true` is from Chameleon, not the agent, such as when a reply failed. It never has the details, because they can be private:
+```json
+{"text": "Something went wrong, so this reply didn't finish.", "note": true, "to": {"door": "front"}}
+```
+With `takes_questions = true`, you also get what the agent has to ask the user first, if it isn't answered in the window within 5 seconds. **Show it only to the user**, and only take an answer from them: Chameleon can't check who it came from. `who` is the agent, and `note` is what anyone else there can see, or null. `all` is what a yes to all of them would cover, or null if there's no such thing. You can print an answer until you hear that the question is over. `allowed` is null if nobody answered:
+```json
+{"ask": 7, "who": "Moth", "what": "run a command\nrm old.txt", "why": "Deletes a file", "all": "commands in this chat", "note": "Waiting for my user to say yes or no.", "to": {"door": "front"}}
+{"answer": 7, "allow": true}
+{"answer": 7, "allow": true, "all": true}
+{"asked": 7, "allowed": true}
+```
 If something goes wrong with a reply, print `{"problem": "why"}` and the user sees it. If a connector stops, it's started again after a wait, and the user sees why.
 
-An event can say what it is, and whether turning the add-on on suggests waking for it:
+An event can say what it is, and whether turning the add-on on suggests waking for it, after how much quiet. With `needs`, it's only offered if that setting has something picked, or isn't "no":
 ```toml
-events = [{ on = "doorbell.rang", about = "Someone rings", wakes = true }]
+events = [{ on = "doorbell.rang", about = "Someone rings", wakes = true, settle = "30s", needs = "doors" }]
 ```
 
 Nothing wakes an agent until the user has a rule for it, in the window or in `profile.toml`:
@@ -134,3 +165,5 @@ A memory add-on usually has `start` print what the agent should always know, `af
 ```
 chameleon addon try FOLDER
 ```
+
+After changing one that's on, press Reload above the agent's chat, or type `/reload` in the terminal.

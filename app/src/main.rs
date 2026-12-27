@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod addons;
+mod keys;
 #[cfg(target_os = "linux")]
 mod launcher;
 mod projects;
@@ -13,13 +14,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chameleon_core::access::Access;
 use chameleon_core::added;
 use chameleon_core::answers::{self, Answers};
+use chameleon_core::chats::Chats;
 use chameleon_core::config::{Config, TERMS, Words, You};
 use chameleon_core::files::slug;
 use chameleon_core::heartbeat::Heartbeat;
 use chameleon_core::helpers::{Helps, Job};
 use chameleon_core::instructions::{self, By, Changes, Part as Told, Tool};
 use chameleon_core::missed::Missed;
-use chameleon_core::oldchats::is_old;
 use chameleon_core::profile::{
     Cache, EngineSettings, ExactModel, Home, MemoryStyle, NewAgent, Own, Profile, Setting,
     Settings, picture_type,
@@ -30,16 +31,17 @@ use chameleon_core::transcript::Records;
 use chameleon_core::wake::Rule;
 use chameleon_daemon::install::{self, Need, Newer, Part, Progress};
 use chameleon_daemon::wire::{
-    AgentStatus, Do, Models, Open, ProgramState, ProgramStatus, Programs, Service, State as Doing,
-    Update,
+    AgentStatus, Do, Limits, Models, Open, ProgramState, ProgramStatus, Programs, Service,
+    State as Doing, Update,
 };
 use chameleon_daemon::{ask, connect, container};
-use chameleon_engine::models::Model;
+use chameleon_engine::{Web, limits::Limit, models::Model};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 use tauri::{State, ipc::Channel};
 use theme::Theme;
@@ -59,6 +61,9 @@ struct App {
     /// What's being installed or signed in to.
     setting_up: Mutex<Option<tokio::task::AbortHandle>>,
     forms: addons::Forms,
+    /// This window's program, and when it was written, to notice an update.
+    program: PathBuf,
+    built: Option<SystemTime>,
 }
 
 /// Whose chat it is.
@@ -82,6 +87,8 @@ struct Card {
     engine: &'static str,
     model: Option<String>,
     can_choose_model: bool,
+    effort: Option<String>,
+    can_choose_effort: bool,
     /// What their engine says it's really running.
     exact_model: Option<String>,
     /// None if their engine decides.
@@ -102,7 +109,10 @@ struct Card {
     /// The add-on that takes the place of the built-in memory.
     memory_addon: Option<String>,
     skills: Vec<String>,
+    /// The names of the ones they can use.
+    keys: Vec<String>,
     tools_off: Vec<String>,
+    web: Vec<Web>,
     wake: Vec<Rule>,
     missed: Missed,
     helps: Option<Helps>,
@@ -115,6 +125,8 @@ struct Card {
 #[derive(Serialize)]
 struct Overview {
     running: bool,
+    /// Whether Chameleon was updated since this window or the background part started.
+    updated: bool,
     /// Whether the questions that are only asked once have been.
     set_up: bool,
     agents: Vec<Card>,
@@ -138,6 +150,9 @@ fn engine(settings: EngineSettings) -> (&'static str, Option<String>) {
 async fn overview(app: State<'_, App>) -> Result<Overview> {
     let status = chameleon_daemon::status(&app.home).await.map_err(words)?;
     let running = status.is_some();
+    // One from before it could tell is an old one.
+    let updated = status.as_ref().is_some_and(|status| status.outdated != Some(false))
+        || written(&app.program).is_some_and(|now| app.built != Some(now));
     let (theirs, work) = status.map(|status| (status.agents, status.work)).unwrap_or_default();
     let projects = projects::overview(&app.home, work);
     let mut statuses: HashMap<_, _> =
@@ -155,10 +170,14 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     Some(addon) => addon.about.name.clone(),
                     None => id.clone(),
                 };
+                // One that can't be read is reported on the page about them.
+                let keys = profile.keys().unwrap_or_default().into_iter().map(|key| key.name);
+                let keys = keys.collect();
                 let settings = profile.settings.in_effect();
                 let addon_names = settings.addons.iter().map(named).collect();
                 let memory_addon = addons.into_iter().find(|addon| addon.about.replaces_memory);
                 let can_choose_model = settings.engine.has_model_setting();
+                let can_choose_effort = settings.engine.has_effort_setting();
                 let cache = settings.engine.has_cache_setting().then_some(settings.cache);
                 // Saved too, so it's known while Chameleon isn't running.
                 let exact_model = status
@@ -182,6 +201,8 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     engine,
                     model,
                     can_choose_model,
+                    effort: settings.effort,
+                    can_choose_effort,
                     exact_model,
                     cache,
                     heartbeat: settings.heartbeat,
@@ -195,7 +216,9 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                     addon_names,
                     memory_addon: memory_addon.map(|addon| addon.about.name),
                     skills: settings.skills,
+                    keys,
                     tools_off: settings.tools_off,
+                    web: settings.web,
                     wake: settings.wake,
                     missed: settings.missed,
                     helps: settings.helps,
@@ -210,6 +233,8 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                 engine: "",
                 model: None,
                 can_choose_model: false,
+                effort: None,
+                can_choose_effort: false,
                 exact_model: None,
                 cache: None,
                 heartbeat: None,
@@ -229,7 +254,9 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
                 addon_names: vec![],
                 memory_addon: None,
                 skills: vec![],
+                keys: vec![],
                 tools_off: vec![],
+                web: vec![],
                 wake: vec![],
                 missed: Missed::Keep,
                 helps: None,
@@ -240,7 +267,7 @@ async fn overview(app: State<'_, App>) -> Result<Overview> {
     });
     let programs = program_states(&app.home, running).await;
     let (set_up, agents) = (app.home.is_set_up(), agents.collect());
-    Ok(Overview { running, set_up, agents, programs, projects })
+    Ok(Overview { running, updated, set_up, agents, programs, projects })
 }
 
 /// The programs the user can turn on and off, and whether they're running.
@@ -283,10 +310,47 @@ async fn picture(app: State<'_, App>, agent: String) -> Result<Option<String>> {
     picture.map(|file| read_picture(&file)).transpose()
 }
 
+/// Gives them this picture, or takes theirs away.
+#[tauri::command]
+async fn change_picture(app: State<'_, App>, agent: String, file: Option<PathBuf>) -> Result<()> {
+    let profile = app.home.open(&agent).map_err(words)?;
+    profile.change_picture(file.as_deref()).map_err(words)
+}
+
 /// A picture the user just chose, to show before anything is saved.
 #[tauri::command]
 async fn chosen_picture(file: PathBuf) -> Result<String> {
     read_picture(&file)
+}
+
+/// Keeps a picture the user pasted, so it can be given like any other file. `data` is its address
+/// in the page.
+#[tauri::command]
+async fn keep_pasted(app: State<'_, App>, data: String) -> Result<PathBuf> {
+    save_pasted(&app.home.run().join("pasted"), &data)
+}
+
+fn save_pasted(folder: &Path, data: &str) -> Result<PathBuf> {
+    let (kind, data) = data
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .filter(|(kind, _)| ["png", "jpeg", "gif", "webp"].contains(kind))
+        .ok_or("only PNG, JPEG, GIF and WebP pictures can be pasted")?;
+    let data = STANDARD.decode(data).map_err(words)?;
+    // By now the ones from yesterday were given, or never will be.
+    let now = SystemTime::now();
+    let day = Duration::from_secs(24 * 60 * 60);
+    for old in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let written = old.metadata().and_then(|old| old.modified()).unwrap_or(now);
+        if now.duration_since(written).is_ok_and(|age| age > day) {
+            fs::remove_file(old.path()).map_err(words)?;
+        }
+    }
+    fs::create_dir_all(folder).map_err(words)?;
+    let at = now.duration_since(SystemTime::UNIX_EPOCH).map_err(words)?.as_millis();
+    let file = folder.join(format!("pasted-{at}.{kind}"));
+    fs::write(&file, data).map_err(words)?;
+    Ok(file)
 }
 
 fn read_picture(file: &Path) -> Result<String> {
@@ -352,6 +416,18 @@ async fn start(app: State<'_, App>) -> Result<()> {
     }
 }
 
+/// Starts the background part and this window again, for an update.
+#[tauri::command]
+async fn restart(app: State<'_, App>, window: tauri::AppHandle) -> Result<()> {
+    chameleon(&app, &["stop"]).await?;
+    chameleon(&app, &["start"]).await?;
+    window.restart()
+}
+
+fn written(program: &Path) -> Option<SystemTime> {
+    program.metadata().and_then(|file| file.modified()).ok()
+}
+
 #[tauri::command]
 async fn starts_at_login(app: State<'_, App>) -> Result<bool> {
     Ok(chameleon(&app, &["service", "status"]).await? == "on")
@@ -400,14 +476,15 @@ fn tell(home: &Home, profile: &Profile, soul: &str, changes: &Changes) -> io::Re
             (addon.about.name.clone(), when.to_owned())
         })
         .collect();
-    let you = Config::load(home)?.you;
+    let config = Config::load(home)?;
     let (mut parts, after) = added::by(&profile.settings.engine);
-    parts.extend(instructions::parts(profile, soul, changes, &you, &told)?);
+    parts.extend(instructions::parts(profile, soul, changes, &config, &told)?);
     parts.extend(after);
     let tool = |tool: serde_json::Value| {
         let part = |name: &str| tool[name].as_str().unwrap_or_default().to_owned();
         let name = part("name");
-        Tool { on: Some(profile.settings.can_use(&name)), about: part("description"), name }
+        let on = Some(profile.settings.can_use(&name));
+        Tool { on, about: config.words.tell(&part("description")), name, web: None }
     };
     let mut tools: Vec<_> = chameleon_daemon::own_tools(profile).into_iter().map(tool).collect();
     let theirs = addons.iter().filter(|addon| addon.about.tools.is_some());
@@ -415,6 +492,21 @@ fn tell(home: &Home, profile: &Profile, soul: &str, changes: &Changes) -> io::Re
         name: addon.about.name.clone(),
         about: "The add-on's own tools.".into(),
         on: None,
+        web: None,
+    }));
+    let web = profile.web();
+    let whose = engine(profile.settings.engine.clone()).0;
+    tools.extend(profile.settings.engine.web().iter().map(|one| {
+        let (name, about) = match (one, &profile.settings.engine) {
+            (Web::Search, EngineSettings::Codex { .. }) => {
+                ("Search the web", "Codex's own. It opens pages too.".into())
+            }
+            (Web::Search, _) => ("Search the web", format!("{whose}'s own.")),
+            (Web::Open, _) => {
+                ("Open web pages", format!("{whose}'s own. It gets words, not pictures."))
+            }
+        };
+        Tool { name: name.into(), about, on: Some(web.contains(one)), web: Some(*one) }
     }));
     if !tools.is_empty() {
         let on = tools.iter().filter(|tool| tool.on != Some(false));
@@ -557,6 +649,14 @@ async fn models_for(app: State<'_, App>, agent: String) -> Result<Vec<Model>> {
     list_models(&app.home, engine, None).await?
 }
 
+/// How much of the user's plan is used, for an engine's `kind`.
+#[tauri::command]
+async fn limits(app: State<'_, App>, kind: &str) -> Result<Vec<Limit>> {
+    let engine = serde_json::from_value(serde_json::json!({"kind": kind})).map_err(words)?;
+    let found: Limits = ask(&app.home, &Open::Limits { engine }).await.map_err(words)?;
+    found
+}
+
 #[tauri::command]
 fn terms() -> [&'static str; 4] {
     TERMS
@@ -622,8 +722,11 @@ async fn make_helper(
 }
 
 #[tauri::command]
-async fn remove_helper(app: State<'_, App>, agent: &str) -> Result<()> {
-    app.home.remove_helper(agent).map_err(words)
+async fn remove_helper(app: State<'_, App>, agent: String) -> Result<()> {
+    if app.home.open(&agent).map_err(words)?.settings.helps.is_none() {
+        return Err("Only helpers can be removed here.".into());
+    }
+    ask(&app.home, &Open::Delete { agent }).await.map_err(words)?
 }
 
 /// Deletes someone for good, with their helpers. The page asks first.
@@ -709,7 +812,7 @@ async fn create(app: State<'_, App>, asked: Asked) -> Result<String> {
     Ok(made)
 }
 
-/// The newest transcript, for showing a chat that's already going.
+/// The record of the current chat.
 #[tauri::command]
 async fn history(app: State<'_, App>, who: Who) -> Result<Vec<serde_json::Value>> {
     let agent = match who {
@@ -719,8 +822,9 @@ async fn history(app: State<'_, App>, who: Who) -> Result<Vec<serde_json::Value>
         }
     };
     let profile = app.home.open(&agent).map_err(words)?;
-    let lines = newest(profile.folder.join("transcripts")).map_err(words)?;
-    Ok(called(&profile, lines))
+    let chats = Chats::load(&app.home.run().join(profile.id())).map_err(words)?;
+    let Some(now) = chats.now else { return Ok(vec![]) };
+    past_chat(app, agent, now).await
 }
 
 /// Lines of a record with their name as it is now.
@@ -739,26 +843,33 @@ struct PastChat {
     name: String,
     /// The first thing anyone said.
     first: String,
+    /// Whether they can carry on with it.
+    can_pick_up: bool,
 }
 
-/// Chats that have ended, newest first.
+/// Every chat but the current one, newest first.
 #[tauri::command]
 async fn past_chats(app: State<'_, App>, agent: String) -> Result<Vec<PastChat>> {
     let profile = app.home.open(&agent).map_err(words)?;
     let status = chameleon_daemon::status(&app.home).await.ok().flatten();
     let status = status.and_then(|all| all.agents.into_iter().find(|one| one.id == agent));
     let chatting = status.is_some_and(|status| status.state != Doing::Asleep);
-    past(&profile.folder.join("transcripts"), chatting).map_err(words)
+    let chats = Chats::load(&app.home.run().join(profile.id())).map_err(words)?;
+    // That one is already on screen.
+    let current = chatting || chats.current(&profile.settings).is_some();
+    let current = chats.now.as_deref().filter(|_| current);
+    let can_pick_up = |name: &str| chats.id(name, &profile.settings).is_some();
+    past(&profile.folder.join("transcripts"), current, can_pick_up).map_err(words)
 }
 
-fn past(folder: &Path, chatting: bool) -> io::Result<Vec<PastChat>> {
-    let mut names = Records::new(folder.into()).list()?;
-    // The one that's going is already on screen.
-    if let Some(now) = names.iter().position(|name| !is_old(name)).filter(|_| chatting) {
-        names.remove(now);
-    }
+fn past(
+    folder: &Path,
+    current: Option<&str>,
+    can_pick_up: impl Fn(&str) -> bool,
+) -> io::Result<Vec<PastChat>> {
+    let names = Records::new(folder.into()).list()?;
     let mut chats = vec![];
-    for name in names {
+    for name in names.into_iter().filter(|name| Some(name.as_str()) != current) {
         let record = BufReader::new(fs::File::open(folder.join(format!("{name}.jsonl")))?);
         let lines = record.lines().map_while(io::Result::ok);
         let mut lines = lines.filter_map(|line| serde_json::from_str(&line).ok());
@@ -766,7 +877,8 @@ fn past(folder: &Path, chatting: bool) -> io::Result<Vec<PastChat>> {
             let text = line["text"].as_str()?.lines().find(|line| !line.trim().is_empty())?;
             Some(text.trim().chars().take(120).collect())
         });
-        chats.extend(first.map(|first| PastChat { name, first }));
+        let can_pick_up = can_pick_up(&name);
+        chats.extend(first.map(|first| PastChat { name, first, can_pick_up }));
     }
     Ok(chats)
 }
@@ -781,19 +893,6 @@ async fn past_chat(
     let folder = profile.folder.join("transcripts");
     let record = chameleon_core::files::child(&folder, &format!("{name}.jsonl"));
     Ok(called(&profile, record.and_then(lines).map_err(words)?))
-}
-
-fn newest(folder: PathBuf) -> io::Result<Vec<serde_json::Value>> {
-    let names = match chameleon_core::files::list(&folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
-        names => names?,
-    };
-    let Some(name) =
-        names.into_iter().filter(|name| name.ends_with(".jsonl") && !is_old(name)).max()
-    else {
-        return Ok(vec![]);
-    };
-    lines(folder.join(name))
 }
 
 fn lines(record: PathBuf) -> io::Result<Vec<serde_json::Value>> {
@@ -823,6 +922,8 @@ fn main() {
     if let Err(error) = launcher::add() {
         eprintln!("couldn't add Chameleon to the menu: {error}");
     }
+    // Found now, because an update can replace it while this is running.
+    let program = std::env::current_exe().unwrap_or_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -838,6 +939,8 @@ fn main() {
             chats: Mutex::default(),
             setting_up: Mutex::default(),
             forms: addons::Forms::default(),
+            built: written(&program),
+            program,
         })
         .invoke_handler(tauri::generate_handler![
             overview,
@@ -847,7 +950,10 @@ fn main() {
             running,
             picture,
             chosen_picture,
+            change_picture,
+            keep_pasted,
             start,
+            restart,
             open_chat,
             told,
             would_be_told,
@@ -859,6 +965,7 @@ fn main() {
             has_key,
             models,
             models_for,
+            limits,
             fonts,
             soul,
             starts_at_login,
@@ -873,8 +980,19 @@ fn main() {
             addons::extras,
             addons::add_extra,
             addons::check_addon,
+            addons::search_addon,
             addons::answer_addon,
             addons::open_link,
+            addons::open_folder,
+            keys::keys,
+            keys::add_key,
+            keys::remove_key,
+            keys::give_key,
+            keys::known_site,
+            keys::keys_in,
+            keys::bring_keys,
+            keys::move_keys,
+            keys::change_vault,
             check_zip,
             make_helper,
             remove_helper,
@@ -882,6 +1000,7 @@ fn main() {
             projects::use_projects,
             projects::add_project,
             projects::start_session,
+            projects::change_project,
             projects::change_session,
             projects::drop_work,
             check_name,
@@ -902,17 +1021,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shows_the_newest_chat_without_its_half_written_line() {
+    fn keeps_what_was_pasted_for_a_day() {
         let folder = tempfile::tempdir().unwrap();
-        assert!(newest(folder.path().join("none")).unwrap().is_empty());
+        let folder = folder.path().join("pasted");
+        let file = save_pasted(&folder, "data:image/png;base64,aGk=").unwrap();
+        assert_eq!(
+            (fs::read(&file).unwrap(), file.extension().unwrap()),
+            (b"hi".into(), "png".as_ref())
+        );
+        for bad in ["data:image/svg+xml;base64,aGk=", "data:image/../x;base64,aGk=", "hi"] {
+            assert!(save_pasted(&folder, bad).is_err());
+        }
+        let old = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        save_pasted(&folder, "data:image/gif;base64,aGk=").unwrap();
+        assert!(!file.exists() && fs::read_dir(&folder).unwrap().count() == 1);
+    }
+
+    #[test]
+    fn shows_past_chats_without_their_half_written_line() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(past(&folder.path().join("none"), None, |_| false).unwrap().is_empty());
         let write = |name: &str, text: &str| fs::write(folder.path().join(name), text).unwrap();
-        write("2026-01-01T10-00-00.jsonl", "{\"text\":\"old\"}\n");
-        write("2026-01-02T10-00-00.jsonl", "{\"text\":\"new\"}\n{\"tex");
-        let lines = newest(folder.path().into()).unwrap();
-        assert_eq!(lines, [serde_json::json!({"text": "new"})]);
-        let chat = |name: &str, first: &str| PastChat { name: name.into(), first: first.into() };
-        let old = chat("2026-01-01T10-00-00", "old");
-        assert_eq!(past(folder.path(), true).unwrap(), [old]);
-        assert_eq!(past(folder.path(), false).unwrap()[0].first, "new");
+        write("2026-01-01T00-00-00.jsonl", "{\"text\":\"\\n old\"}\n");
+        write("2026-01-02T00-00-00.jsonl", "{\"text\":\"new\"}\n{\"te");
+        assert_eq!(lines(folder.path().join("2026-01-02T00-00-00.jsonl")).unwrap().len(), 1);
+        let chat = |name: &str, first: &str, can_pick_up| PastChat {
+            name: name.into(),
+            first: first.into(),
+            can_pick_up,
+        };
+        let is_old = |name: &str| name.starts_with("2026-01-01");
+        let (old, new) = ("2026-01-01T00-00-00", "2026-01-02T00-00-00");
+        let all = [chat(new, "new", false), chat(old, "old", true)];
+        assert_eq!(past(folder.path(), None, is_old).unwrap(), all);
+        assert_eq!(past(folder.path(), Some(new), is_old).unwrap(), all[1..]);
     }
 }

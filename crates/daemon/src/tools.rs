@@ -4,21 +4,31 @@
 //! same thing everywhere.
 
 use crate::addons::{Server, Whose, try_out};
-use crate::agent::{Agent, Command};
+use crate::agent::{Agent, Command, address_of};
+use crate::drive;
 use crate::reload::BRIDGE;
+use crate::socket::ask;
+use crate::wire::{Open, State, Update, WorkStatus};
 use crate::{check, judge};
 use chameleon_core::access::{Ask, Change, Reach};
 use chameleon_core::addons::Addon;
-use chameleon_core::config::Config;
+use chameleon_core::bring::Files;
+use chameleon_core::config::{Config, Words};
 use chameleon_core::files::{self, invalid};
 use chameleon_core::heartbeat::{Every, Heartbeat};
-use chameleon_core::helpers::Job;
+use chameleon_core::helpers::{Job, explain_source};
 use chameleon_core::keepsakes::NewKeepsake;
-use chameleon_core::memory::Memory;
+use chameleon_core::keys;
+use chameleon_core::memory::{self, Memory};
 use chameleon_core::missed::Missed;
 use chameleon_core::oldchats::{self, Chat};
 use chameleon_core::profile::{EngineSettings, Own, Profile, Setting};
+use chameleon_core::projects::{How, Project, Session};
+use chameleon_core::skills::Skill;
+use chameleon_core::transcript::Records;
+use chameleon_core::userkeys::{self, Reply, UserKey};
 use chameleon_core::wake::{Quiet, Rule};
+use chameleon_engine::work::Coder;
 use chameleon_engine::{CHECK, Image};
 use serde_json::{Value, json};
 use std::io;
@@ -79,7 +89,7 @@ async fn answer(agent: &Agent, review: bool, request: &Value) -> Option<Value> {
     // Notifications have no ID and need no answer.
     let id = request.get("id")?;
     let params = &request["params"];
-    let failed = |error: io::Error| json!({"content": [text(error.to_string())], "isError": true});
+    let failed = |error: io::Error| json!({"content": [text(agent.tell(&error.to_string()))], "isError": true});
     let result = match request["method"].as_str().unwrap_or_default() {
         "initialize" => {
             let wanted = params["protocolVersion"].as_str().unwrap_or_default();
@@ -106,7 +116,12 @@ async fn answer(agent: &Agent, review: bool, request: &Value) -> Option<Value> {
             let name = params["name"].as_str().unwrap_or_default();
             let called = match agent.profile() {
                 Ok(profile) => {
-                    Tools { agent, profile, review }.call(name, &params["arguments"]).await
+                    let tools = Tools { agent, profile, review };
+                    let on = tools.on(name, &params["arguments"]);
+                    if !review && !on.is_empty() {
+                        agent.update(Update::Tool { name: name.into(), on });
+                    }
+                    tools.call(name, &params["arguments"]).await
                 }
                 Err(error) => Err(error),
             };
@@ -126,7 +141,7 @@ pub async fn list(agent: &Agent, profile: Profile) -> Vec<Value> {
 }
 
 /// Keeps two add-ons' tools apart. Engines only allow plain letters here.
-fn prefix(addon: &Addon) -> String {
+pub fn prefix(addon: &Addon) -> String {
     let plain = |c: char| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' };
     format!("{}__", addon.id.chars().map(plain).collect::<String>())
 }
@@ -149,7 +164,7 @@ pub fn own(profile: &Profile) -> Vec<Value> {
         let skill = ("skill", "Its name", true);
         tools.push(tool("read_skill", "Read one of your skills.", &[skill, file]));
     }
-    if builds_addons(profile) {
+    if profile.settings.helps.is_some() {
         let addon = ("addon", "The name of its folder", true);
         let about = "Run every part of an add-on once and see what happens.";
         tools.push(tool("try_addon", about, &[addon]));
@@ -160,6 +175,25 @@ pub fn own(profile: &Profile) -> Vec<Value> {
         );
         let about = "Turn an add-on on for the agent you're helping. The user is asked.";
         tools.push(tool("turn_on_addon", about, &[addon, wake_on]));
+        let job = (
+            "job",
+            "\"add-on\" to make an add-on or a skill, \"memory\" to build a memory, or \
+             \"import\" to bring things in from another app",
+            true,
+        );
+        let brief = (
+            "brief",
+            "Everything they need to know, because they can't see this chat: what's wanted, what \
+             you found out, and where things are",
+            true,
+        );
+        let source = ("source", "The folder or zip to import from", false);
+        let about = "Get another helper for the agent you're helping, and give them a job. The \
+                     user is asked. You hear back when it's done.";
+        tools.push(tool("get_helper", about, &[job, brief, source]));
+        let about = "Tell the helper who asked you for something how it went. Once for each time \
+                     they ask.";
+        tools.push(tool("report_back", about, &[("text", "What you did, and what's left", true)]));
     }
     if imports(profile) {
         let path = ("path", "The file or folder they're in", true);
@@ -170,10 +204,43 @@ pub fn own(profile: &Profile) -> Vec<Value> {
         let about = "Copy old chats into the record of the agent you're helping. The user is \
                      asked. Any that are already there are skipped.";
         tools.push(tool("bring_in_chats", about, &[path, which]));
+        if profile.memory().is_some() {
+            let path = ("path", "A note, or a folder of them", true);
+            let about = "Copy notes into the archive of the agent you're helping, exactly as they \
+                         are. The user is asked. Files that are already there aren't replaced.";
+            tools.push(tool("bring_in_notes", about, &[path]));
+        }
         let whole = ("text", "All of it, in the words it was written in", true);
         let about = "Give the agent you're helping their old personality, in place of what's \
                      there. The user is asked.";
         tools.push(tool("bring_in_personality", about, &[whole]));
+        tools.push(tool(
+            "see_their_setup",
+            "See what the agent you're helping has here now: settings, folders, add-ons, skills, \
+             heartbeat and the names of their keys.",
+            &[],
+        ));
+        let path = ("path", "A file, or a folder with everything in it", true);
+        let inside =
+            ("into", "A folder to put it in, inside theirs. Leave it out for none.", false);
+        let about = "Copy anything into the own folder of the agent you're helping: art, scripts, \
+                     projects. The user is asked. Files that usually hold keys stay behind, and \
+                     nothing that's there is replaced.";
+        tools.push(tool("bring_in_files", about, &[path, inside]));
+        let path = ("path", "The skill's folder, with a SKILL.md in it", true);
+        let about = "Add a skill, and turn it on for the agent you're helping. The user is asked.";
+        tools.push(tool("bring_in_skill", about, &[path]));
+        let path = ("path", "The whole path of a .env file", true);
+        let names = ("names", "Which ones, with commas. Leave it out to see what there is.", false);
+        let about = "Bring keys in for the agent you're helping, without seeing them. The user is \
+                     asked.";
+        tools.push(tool("bring_in_keys", about, &[path, names]));
+        tools.push(tool(
+            "look_in_another_folder",
+            "Ask the user to let you open one more folder. You can't change anything in it, and \
+             files that usually hold keys stay closed.",
+            &[("folder", "Its whole path", true), ("why", "What's in it that you need", true)],
+        ));
         tools.push(tool(
             "bring_in_keepsake",
             "Copy something into the keepsakes of the agent you're helping. The user is asked.",
@@ -307,11 +374,14 @@ pub fn own(profile: &Profile) -> Vec<Value> {
     }
     let access = &profile.settings.access;
     if access.files() {
-        let start =
-            if access.folders.is_empty() { "their home folder" } else { "your first folder" };
+        let start = match (&access.own, access.folders.is_empty()) {
+            (Some(_), _) => "your own folder",
+            (None, true) => "their home folder",
+            (None, false) => "your first folder",
+        };
         let relative = format!("Relative to {start}, or a full path");
         let path = ("path", relative.as_str(), true);
-        tools.push(tool("list_folder", "See what's in one of the user's folders.", &[path]));
+        tools.push(tool("list_folder", "See what's in a folder.", &[path]));
         tools.push(tool(
             "read_file",
             "Read a text file, or look at a picture.",
@@ -332,19 +402,134 @@ pub fn own(profile: &Profile) -> Vec<Value> {
             ],
         ));
     }
+    let keys = profile.keys().unwrap_or_default();
+    let sent: Vec<_> = keys.iter().filter(|key| !key.is_handed_over()).collect();
+    if !sent.is_empty() {
+        let about = format!(
+            "Send a web request with one of the user's keys in it. The key is added for you, and \
+             you never see it. It only goes to its own site.\n{}",
+            say_keys(profile, &sent)
+        );
+        tools.push(tool(
+            "use_key",
+            &about,
+            &[
+                ("key", "Its name", true),
+                ("address", "Everything after the site, such as /v1/lights?room=2", true),
+                ("method", "GET unless you say, or HEAD, POST, PUT, PATCH, DELETE", false),
+                ("headers", "One on each line, such as Accept: text/plain", false),
+                ("body", "What to send. It's JSON unless a Content-Type says otherwise.", false),
+            ],
+        ));
+    }
     if access.shell {
         let place = match access.reach {
             Reach::Container => "bash, in your container",
             _ if cfg!(windows) => "PowerShell, on the user's computer",
             _ => "bash, on the user's computer",
         };
-        let about = format!(
+        let mut about = format!(
             "Run a command in {place}. It gets 10 minutes, and \
              anything it leaves running is stopped when it ends."
         );
+        let handed: Vec<_> = keys.iter().filter(|key| key.is_handed_over()).collect();
+        if !handed.is_empty() {
+            about.push_str(&format!(" Keys it has:\n{}", say_keys(profile, &handed)));
+        }
         tools.push(tool("run_command", &about, &[("command", "The command", true)]));
     }
+    if access.projects {
+        tools.extend(of_projects());
+    }
     tools
+}
+
+fn of_projects() -> Vec<Value> {
+    let project = ("project", "Its ID from list_projects", true);
+    let session = ("session", "Its ID", true);
+    let hear =
+        "You're woken with what it says last, so finish what you're saying instead of waiting.";
+    vec![
+        tool(
+            "list_projects",
+            "See the user's projects and the Claude Code and Codex sessions in them.",
+            &[("project", "Only this one, with every session", false)],
+        ),
+        tool(
+            "start_session",
+            &format!(
+                "Give a job to a new session in a project. It's a coding agent with tools of its \
+                 own, and several can work at once. {hear}"
+            ),
+            &[
+                project,
+                (
+                    "brief",
+                    "Everything it needs to know, because it can't see this chat. The first line \
+                     is its title.",
+                    true,
+                ),
+                ("engine", "\"claude\" or \"codex\", if not the project's usual one", false),
+                ("model", "If not the project's usual one", false),
+            ],
+        ),
+        tool(
+            "message_session",
+            &format!("Say something in a session, once it's done with what it's on. {hear}"),
+            &[project, session, ("text", "What to say", true)],
+        ),
+        tool(
+            "read_session",
+            "Read what was said and done in a session. Without a line, gives the end.",
+            &[project, session, ("from_line", "Start from this line of it", false)],
+        ),
+        tool(
+            "stop_session",
+            "Stop what a session is doing. Its chat is kept.",
+            &[project, session],
+        ),
+    ]
+}
+
+/// How many of a project's sessions are listed, unless it's the only project asked about.
+const MOST_SESSIONS: usize = 10;
+
+fn say_session(session: &Session, status: Option<&WorkStatus>, words: &Words) -> String {
+    let doing = match status {
+        Some(status) if status.asks > 0 => words.tell("waiting for the user's answer"),
+        Some(status) if status.state == State::Replying => "working".into(),
+        Some(WorkStatus { problem: Some(problem), .. }) => format!("failed: {problem}"),
+        _ => "not working".to_owned(),
+    };
+    format!("- {}: \"{}\", {}, {doing}", session.id, session.title, session.how.engine.name())
+}
+
+/// Each key an agent can use, and how.
+pub fn say_keys(profile: &Profile, keys: &[&UserKey]) -> String {
+    let access = &profile.settings.access;
+    let lines = keys.iter().map(|key| match &key.site {
+        // A container can't reach an address on the user's computer.
+        Some(site) if access.shell && access.reach != Reach::Container => format!(
+            "- {}: {site}. In a command, use ${} in place of the site, without the key.",
+            key.name,
+            address_of(key)
+        ),
+        Some(site) => format!("- {}: {site}", key.name),
+        None => format!("- ${}. Don't print it or write it anywhere.", key.name),
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A request as the user is asked about it.
+fn say_request(arguments: &Value) -> String {
+    let given = |key: &str| arguments[key].as_str().unwrap_or_default();
+    let method = if given("method").is_empty() { "GET" } else { given("method") };
+    let what = format!("use {}\n{} {}", given("key"), method.to_uppercase(), given("address"));
+    [what.as_str(), given("headers"), given("body")]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn of_memory(profile: &Profile) -> Vec<Value> {
@@ -358,7 +543,8 @@ fn of_memory(profile: &Profile) -> Vec<Value> {
         if memory.has_archive() {
             let file = (
                 "archive_file",
-                "Use this file in the archive, such as \"garden\", instead of your main memory",
+                "Use this file in the archive, such as \"garden\" or \"people/bill\", instead of \
+                 your main memory",
                 false,
             );
             remember.push(file);
@@ -379,15 +565,11 @@ fn of_memory(profile: &Profile) -> Vec<Value> {
             tools.push(tool(
                 "read_archive",
                 "Read a file in your archive. Without a file, lists them all.",
-                &[("file", "The file's name", false)],
+                &[("file", "Such as \"garden\" or \"people/bill\"", false)],
             ));
         }
     }
     tools
-}
-
-fn builds_addons(profile: &Profile) -> bool {
-    profile.settings.helps.as_ref().is_some_and(|helps| helps.job != Job::Import)
 }
 
 fn imports(profile: &Profile) -> bool {
@@ -401,6 +583,14 @@ async fn chats(path: PathBuf) -> io::Result<Vec<Chat>> {
         Err(invalid("there are no chats there that I can read"))
     } else {
         Ok(found)
+    }
+}
+
+/// A path that can start with `~`.
+fn home_path(path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) => std::env::home_dir().unwrap_or_default().join(rest.trim_start_matches('/')),
+        None => path.into(),
     }
 }
 
@@ -419,11 +609,20 @@ pub struct Tools<'a> {
 
 impl Tools<'_> {
     async fn list(&self) -> Vec<Value> {
+        let words = self.agent.words();
+        let ours = |mut tools: Vec<Value>| {
+            tools.iter_mut().for_each(|tool| describe(tool, &words));
+            tools
+        };
         if self.review {
-            return of_memory(&self.profile);
+            return ours(of_memory(&self.profile));
         }
         let mut tools = self.of_addons().await;
-        tools.extend(own(&self.profile));
+        tools.extend(ours(own(&self.profile)));
+        if !Config::load(&self.agent.home).is_ok_and(|config| config.projects) {
+            let gone = of_projects();
+            tools.retain(|tool| gone.iter().all(|one| one["name"] != tool["name"]));
+        }
         tools.retain(|tool| self.profile.settings.can_use(tool["name"].as_str().unwrap_or("")));
         tools
     }
@@ -432,6 +631,10 @@ impl Tools<'_> {
     /// anything left out, and `call` is the tool and its arguments.
     async fn may(&self, what: String, whole: &str, call: (&str, &Value)) -> io::Result<()> {
         let checked = self.agent.checked.lock().unwrap().take(call.0, call.1);
+        let all = self.kind(call.0, call.1);
+        if self.agent.is_allowed(&all) {
+            return Ok(());
+        }
         let why = match self.profile.settings.access.ask {
             Ask::Never => return Ok(()),
             Ask::Risky if checked => return Ok(()),
@@ -446,12 +649,36 @@ impl Tools<'_> {
                 Some(why)
             }
         };
-        self.agent.ask(what, why).await
+        self.agent.ask_each(what, why, &all).await
+    }
+
+    /// What a yes to all would cover, for something the user can be asked about.
+    pub fn kind(&self, name: &str, arguments: &Value) -> String {
+        match name {
+            "run_command" => "commands".into(),
+            "write_file" | "edit_file" => {
+                let path = arguments["path"].as_str().unwrap_or_default();
+                let real = self.profile.settings.access.file(path);
+                let notes = imports(&self.profile)
+                    && real
+                        .is_ok_and(|real| self.helped_notes().is_ok_and(|n| real.starts_with(n)));
+                if notes { "notes" } else { "file changes" }.into()
+            }
+            "try_addon" => "add-on tests".into(),
+            "use_key" => format!("requests with {}", arguments["key"].as_str().unwrap_or_default()),
+            _ => {
+                let addons = self.profile.addons().unwrap_or_default();
+                let addon = addons.iter().find(|addon| name.starts_with(&prefix(addon)));
+                format!("{} tools", addon.map_or(name, |addon| &addon.about.name))
+            }
+        }
     }
 
     /// Makes a change to the user's files, once they've said yes if they want to be asked.
     async fn change(&self, change: Change, call: (&str, &Value)) -> io::Result<()> {
-        self.may(change.summary.clone(), &change.whole, call).await?;
+        if !self.profile.settings.access.is_own(change.path()) {
+            self.may(change.summary.clone(), &change.whole, call).await?;
+        }
         let summary = change.summary.lines().next().unwrap_or_default().to_owned();
         {
             let _changing = self.agent.changing.lock().await;
@@ -462,9 +689,11 @@ impl Tools<'_> {
     }
 
     async fn server(&self, addon: &Addon) -> io::Result<Option<Arc<Server>>> {
-        let answers = self.profile.answers(&addon.id);
+        let (answers, user) = (self.profile.answers(&addon.id), self.agent.words().user);
         let mut servers = self.agent.servers.lock().await;
-        if let Some(server) = servers.get(&addon.id).filter(|server| server.is_open(&answers)) {
+        if let Some(server) =
+            servers.get(&addon.id).filter(|server| server.is_open(&answers, &user))
+        {
             return Ok(Some(server.clone()));
         }
         let whose = Whose::new(&self.agent.home, &self.profile, addon);
@@ -552,11 +781,144 @@ impl Tools<'_> {
         theirs.change(Setting::Wake(rules))?;
         Ok(match addon.lacks(&theirs.answers(&addon.id)) {
             Some(lacking) => format!(
-                "it's on, but does nothing until the user fills in its {lacking}, in the side \
-                 panel under Add-ons and skills"
+                "it's on, but does nothing until {} fills in its {lacking}, in their settings \
+                 under Add-ons and skills",
+                self.agent.tell("the user")
             ),
             None => "it's on, from their next message".into(),
         })
+    }
+
+    /// The real path of something to open. An import helper can't open what usually holds keys.
+    fn opens(&self, path: &str) -> io::Result<PathBuf> {
+        let access = &self.profile.settings.access;
+        let real = access.file(path)?;
+        if imports(&self.profile) {
+            self.sources()?.iter().try_for_each(|source| keys::check(&real, source))?;
+        }
+        Ok(real)
+    }
+
+    /// The folders an import helper brings things in from.
+    fn sources(&self) -> io::Result<Vec<PathBuf>> {
+        let own = [self.helped()?.folder.join("memory"), self.agent.home.addons_folder()];
+        let folders = self.profile.settings.access.folders.iter();
+        Ok(folders.filter(|folder| !own.contains(folder)).cloned().collect())
+    }
+
+    /// Where the notes of who it helps really are.
+    fn helped_notes(&self) -> io::Result<PathBuf> {
+        self.helped()?.folder.join("memory").canonicalize()
+    }
+
+    /// An import helper changes notes and add-ons, never what it brings things in from.
+    fn writes(&self, path: &str) -> io::Result<()> {
+        let real = self.profile.settings.access.file(path)?;
+        if imports(&self.profile) {
+            let addons = self.agent.home.addons_folder().canonicalize();
+            let own = [self.helped_notes(), addons];
+            if !own.into_iter().flatten().any(|folder| real.starts_with(folder)) {
+                return Err(invalid("you can only change their notes and add-ons"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Always asks, whatever the settings say, because it's another agent using their plan.
+    async fn get_helper(&self, job: &str, brief: &str, source: Option<&str>) -> io::Result<String> {
+        let job = match job {
+            "add-on" => Job::Addon,
+            "memory" => Job::Memory,
+            "import" => Job::Import,
+            _ => return Err(invalid("the job is \"add-on\", \"memory\" or \"import\"")),
+        };
+        let source = source.map(home_path);
+        let theirs = self.helped()?;
+        let home = &self.agent.home;
+        if home
+            .find_helper(job, &theirs, source.as_deref())
+            .is_some_and(|h| h.id() == self.agent.id)
+        {
+            return Err(invalid("that's your own job"));
+        }
+        let kind = job.title();
+        let from = source.as_ref().map(|source| format!("\nfrom {}", source.display()));
+        let from = from.unwrap_or_default();
+        let name = &theirs.settings.name;
+        self.agent.ask(format!("get an {kind} for {name}{from}\n{brief}"), None).await?;
+        let mut helper = home.make_helper(job, &theirs.id(), source.as_deref())?;
+        helper.asked_by(Some(&self.agent.id))?;
+        let helper_name = helper.settings.name.clone();
+        let text = format!("{brief}\n\n(When it's done, or if it can't be, use `report_back`.)");
+        self.tell(helper.id(), text).await?;
+        self.agent.send(Command::Did(format!("got {helper_name}")));
+        Ok(format!(
+            "{helper_name} is on it. Finish what you're saying: you're woken when they report back. \
+             If they have questions, they ask the user in their own chat."
+        ))
+    }
+
+    /// Once for each time someone asked, so two helpers can't keep each other going.
+    async fn report_back(&self, text: &str) -> io::Result<String> {
+        let asked_by =
+            self.profile.settings.helps.as_ref().and_then(|helps| helps.asked_by.clone());
+        let to = asked_by.ok_or_else(|| invalid("no helper is waiting for you"))?;
+        self.profile.clone().asked_by(None)?;
+        if self.agent.home.open(&to).is_err() {
+            return Err(invalid("that helper is gone. Tell the user instead"));
+        }
+        self.tell(to, text.into()).await?;
+        Ok("they know".into())
+    }
+
+    async fn tell(&self, agent: String, text: String) -> io::Result<()> {
+        let from = self.profile.settings.name.clone();
+        let told: Result<(), String> =
+            ask(&self.agent.home, &Open::Tell { agent, from, text }).await?;
+        told.map_err(io::Error::other)
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn look_in_another_folder(&self, folder: &str, why: &str) -> io::Result<String> {
+        let folder = home_path(folder).canonicalize()?;
+        if !folder.is_dir() {
+            return Err(invalid("that isn't a folder"));
+        }
+        keys::check(&folder, Path::new("/"))?;
+        let have = |profile: &Profile| {
+            profile.settings.access.folders.iter().any(|one| folder.starts_with(one))
+        };
+        if !have(&self.profile) {
+            self.agent.ask(format!("look in {}\n{why}", folder.display()), None).await?;
+            // Read again, because the user can take a while to answer.
+            let mut profile = self.agent.profile()?;
+            if !have(&profile) {
+                let mut access = profile.settings.access.clone();
+                access.folders.push(folder.clone());
+                profile.change(Setting::Access(access))?;
+            }
+        }
+        let about = explain_source(&self.agent.home, &folder, &self.helped()?.settings.name)?;
+        Ok(format!("you can open {} now. {about}", folder.display()))
+    }
+
+    /// What a tool is being used on, for the user to see.
+    fn on(&self, name: &str, arguments: &Value) -> String {
+        let given = |key: &str| arguments[key].as_str().filter(|value| !value.trim().is_empty());
+        // These name something of the agent's own, not a place on the computer.
+        let own = ["read_archive", "read_skill"].contains(&name).then(|| given("file")).flatten();
+        let words = given("command").or(given("title")).or(given("key"));
+        if let Some(words) = words.or(given("archive_file")).or(own) {
+            return words.lines().next().unwrap_or_default().chars().take(80).collect();
+        }
+        let path = given("path").or(given("file")).or((name == "list_folder").then_some(""));
+        let Some(path) = path else { return String::new() };
+        let path = self.profile.settings.access.start().unwrap_or_default().join(path);
+        let home = std::env::home_dir().unwrap_or_default();
+        match path.strip_prefix(&home) {
+            Ok(rest) => Path::new("~").join(rest).display().to_string(),
+            Err(_) => path.display().to_string(),
+        }
     }
 
     /// Who a helper is for.
@@ -566,7 +928,7 @@ impl Tools<'_> {
     }
 
     async fn look_through_chats(&self, path: &str, from: usize) -> io::Result<String> {
-        let found = chats(self.profile.settings.access.file(path)?).await?;
+        let found = chats(self.opens(path)?).await?;
         let mut list = format!("{} chats\n", found.len());
         for (at, chat) in found.iter().enumerate().skip(from.max(1) - 1) {
             if list.len() > MOST_LISTED {
@@ -591,7 +953,7 @@ impl Tools<'_> {
         if !theirs.settings.transcripts {
             return Err(invalid(format!("{name}'s full record is off")));
         }
-        let found = chats(self.profile.settings.access.file(path)?).await?;
+        let found = chats(self.opens(path)?).await?;
         let picked = oldchats::pick(which, found.len())?;
         let days = || picked.iter().map(|at| found[*at].day());
         let count = picked.len();
@@ -605,7 +967,7 @@ impl Tools<'_> {
         if count > 8 {
             what.push_str(&format!("\n+ {} more", count - 8));
         }
-        self.agent.ask(what, None).await?;
+        self.agent.ask_each(what, None, "old chats").await?;
         let user = Config::load(&self.agent.home)?.you.name.unwrap_or_else(|| "user".into());
         let records = theirs.folder.join("transcripts");
         let (to, whose) = (records.clone(), name.clone());
@@ -619,6 +981,46 @@ impl Tools<'_> {
         let new = tokio::task::spawn_blocking(save).await??;
         self.agent.send(Command::Did(format!("copied {new} old chats into {name}'s record")));
         Ok(format!("{new} are in, and {} were already there", count - new))
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn bring_in_notes(&self, path: &str) -> io::Result<String> {
+        let theirs = self.helped()?;
+        let name = &theirs.settings.name;
+        let archive = theirs.memory().filter(Memory::has_archive);
+        let archive = archive.ok_or_else(|| invalid(format!("{name} has no archive")))?;
+        let found = memory::notes_in(&self.opens(path)?)?;
+        let (notes, closed): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|(_, path)| self.opens(&path.to_string_lossy()).is_ok());
+        if notes.is_empty() {
+            return Err(invalid("there are no notes there that you can open"));
+        }
+        let count = notes.len();
+        let mut what = format!("copy {count} notes into {name}'s archive");
+        for (name, _) in notes.iter().take(12) {
+            what.push_str(&format!("\n+ {name}"));
+        }
+        if count > 12 {
+            what.push_str(&format!("\n+ {} more", count - 12));
+        }
+        self.agent.ask_each(what, None, "notes").await?;
+        let (new, taken) = archive.bring_in(&notes)?;
+        self.agent.send(Command::Did(format!("copied {} notes into {name}'s archive", new.len())));
+        let mut done = format!("copied: {}", new.join(", "));
+        if !taken.is_empty() {
+            done.push_str(&format!(
+                "\nleft out, because there's another with that name: {}",
+                taken.join(", ")
+            ));
+        }
+        if !closed.is_empty() {
+            let closed: Vec<_> = closed.into_iter().map(|(name, _)| name).collect();
+            done.push_str(&format!(
+                "\nleft out, because they usually hold keys: {}",
+                closed.join(", ")
+            ));
+        }
+        Ok(done)
     }
 
     /// Always asks, whatever the settings say.
@@ -637,6 +1039,175 @@ impl Tools<'_> {
         Ok(format!("saved, from {name}'s next chat"))
     }
 
+    fn see_their_setup(&self) -> io::Result<String> {
+        let theirs = self.helped()?;
+        let settings = &theirs.settings;
+        let list = |all: Vec<String>| if all.is_empty() { "none".into() } else { all.join(", ") };
+        let on = |on: bool| if on { "on" } else { "off" };
+        let access = &settings.access;
+        let own = theirs.own_folder();
+        let folders = access.folders.iter().map(|folder| folder.display().to_string()).collect();
+        let addons = settings.addons.iter().map(|id| {
+            let addon = self.agent.home.addon(id);
+            let lacks = addon.as_ref().ok().and_then(|one| one.lacks(&theirs.answers(id)));
+            lacks.map_or(id.clone(), |lacks| format!("{id} (needs its {lacks})"))
+        });
+        let rules = settings.wake.iter().map(Rule::say).collect();
+        let heartbeat = settings.heartbeat.as_ref().map_or("off".into(), |beat| {
+            format!("every {}, saying \"{}\"", String::from(beat.every), beat.message)
+        });
+        let keys = theirs.keys()?.into_iter().map(|key| key.name).collect();
+        Ok(format!(
+            "Name: {}\nPersonality: {}\nOwn folder: {} ({})\nOther folders: {}\nCommands: {}\n\
+             Full record: {}\nKeepsakes: {}\nHeartbeat: {heartbeat}\nWoken by: {}\nAdd-ons: {}\n\
+             Skills: {}\nKeys: {}",
+            settings.name,
+            if theirs.soul()?.trim().is_empty() { "none yet" } else { "written" },
+            own.display(),
+            list(files::list(&own)?),
+            match access.reach {
+                Reach::Everything => self.agent.tell("everything the user can open"),
+                _ => list(folders),
+            },
+            on(access.shell),
+            on(settings.transcripts),
+            on(settings.keepsakes),
+            list(rules),
+            list(addons.collect()),
+            list(settings.skills.clone()),
+            list(keys),
+        ))
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn bring_in_files(&self, path: &str, into: &str) -> io::Result<String> {
+        let theirs = self.helped()?;
+        let name = theirs.settings.name.clone();
+        let own = theirs.own_folder();
+        let plain = |part| matches!(part, std::path::Component::Normal(_));
+        if !Path::new(into).components().all(plain) {
+            return Err(invalid("\"into\" is a folder inside theirs, such as old/site"));
+        }
+        let from = self.opens(path)?;
+        let sources = self.sources()?;
+        let find = move || {
+            let is_open = |path: &Path| sources.iter().all(|one| keys::check(path, one).is_ok());
+            Files::find(&from, is_open)
+        };
+        let found = tokio::task::spawn_blocking(find).await??;
+        if found.all.is_empty() {
+            return Err(invalid("there's nothing there that can come along"));
+        }
+        let count = found.all.len();
+        let files = if count == 1 { "1 file" } else { &format!("{count} files") };
+        let mut what = format!("copy {files}, {}, into {name}'s own folder", found.say_size());
+        for (to, _) in found.all.iter().take(8) {
+            what.push_str(&format!("\n+ {}", Path::new(into).join(to).display()));
+        }
+        if count > 8 {
+            what.push_str(&format!("\n+ {} more", count - 8));
+        }
+        self.agent.ask_each(what, None, "files").await?;
+        let to = own.join(into);
+        let copy = move || found.copy(&to).map(|(new, taken)| (new, taken, found.closed));
+        let (new, taken, closed) = tokio::task::spawn_blocking(copy).await??;
+        self.agent.send(Command::Did(format!("copied {new} files into {name}'s own folder")));
+        let mut done = format!("{new} are in {}", own.join(into).display());
+        let same = count - new - taken.len();
+        if same > 0 {
+            done.push_str(&format!(", and {same} were already there"));
+        }
+        for (all, why) in
+            [(taken, "there's a different one there"), (closed, "they usually hold keys")]
+        {
+            if !all.is_empty() {
+                let names: Vec<_> =
+                    all.iter().take(30).map(|one| one.display().to_string()).collect();
+                done.push_str(&format!(
+                    "\n{} left out, because {why}: {}",
+                    all.len(),
+                    names.join(", ")
+                ));
+            }
+        }
+        Ok(done)
+    }
+
+    /// Always asks, whatever the settings say.
+    async fn bring_in_skill(&self, path: &str) -> io::Result<String> {
+        let from = self.opens(path)?;
+        let skill = Skill::load(from.clone())?;
+        let id = files::slug(&skill.id);
+        let theirs = self.helped()?;
+        let name = &theirs.settings.name;
+        let is_here = self.agent.home.skills_folder().join(&id).exists();
+        let what = match is_here {
+            true => format!("turn on the skill {id} for {name}. It's here already"),
+            false => format!("add the skill {id}, and turn it on for {name}"),
+        };
+        self.agent.ask_each(format!("{what}\n{}", skill.about), None, "skills").await?;
+        if !is_here {
+            self.agent.home.add(&from)?;
+        }
+        let mut theirs = self.helped()?;
+        let mut skills = theirs.settings.skills.clone();
+        if !skills.contains(&id) {
+            skills.push(id.clone());
+        }
+        theirs.change(Setting::Skills(skills))?;
+        self.agent.send(Command::Did(format!("gave {} the skill {id}", theirs.settings.name)));
+        Ok(format!("{id} is on, in {}", self.agent.home.skills_folder().join(&id).display()))
+    }
+
+    /// Always asks, whatever the settings say. The helper only gets names.
+    async fn bring_in_keys(&self, path: &str, names: Option<&str>) -> io::Result<String> {
+        let file = self.profile.settings.access.file(path)?;
+        let theirs = self.helped()?;
+        let (home, name) = (self.agent.home.clone(), theirs.settings.name.clone());
+        let Some(names) = names else {
+            let look = move || userkeys::look(&home, &file);
+            let found = tokio::task::spawn_blocking(look).await??;
+            let has = self.agent.tell(" (the user has one here already)");
+            let say = |one: &userkeys::Found| {
+                let taken = if one.taken { has.as_str() } else { "" };
+                format!("{}{taken}", one.name)
+            };
+            return Ok(found.iter().map(say).collect::<Vec<_>>().join("\n"));
+        };
+        let names: Vec<_> = names.split(',').map(|name| name.trim().to_owned()).collect();
+        let (from, id) = (file.clone(), theirs.id());
+        let plan = move || {
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            userkeys::plan(&home, &from, &id, &names)
+        };
+        let plan = tokio::task::spawn_blocking(plan).await??;
+        let count = plan.new.len() + plan.share.len();
+        if count == 0 {
+            return Ok(format!("{name} can use those already"));
+        }
+        let mut what = format!("let {name} use {count} keys from {}", file.display());
+        let new = plan.new.iter().map(|key| (&key.name, &key.site));
+        for (key, site) in new.chain(plan.share.iter().map(|key| (&key.name, &key.site))) {
+            what.push_str(&match site {
+                Some(site) => format!("\n+ {key}, only for {site}"),
+                None => format!("\n+ {key}, for {name}'s commands, which could read it"),
+            });
+        }
+        self.agent.ask(what, None).await?;
+        let (home, id) = (self.agent.home.clone(), theirs.id());
+        let bring = move || {
+            userkeys::bring(&home, &file, plan.new)?;
+            for mut key in plan.share {
+                key.agents.push(id.clone());
+                userkeys::give(&home, &key.name, key.agents)?;
+            }
+            io::Result::Ok(())
+        };
+        tokio::task::spawn_blocking(bring).await??;
+        self.agent.send(Command::Did(format!("gave {name} {count} keys")));
+        Ok("they're in. The ones for commands are `$NAME` there, as before".into())
+    }
+
     async fn bring_in_keepsake(&self, new: NewKeepsake<'_>) -> io::Result<String> {
         let theirs = self.helped()?;
         let name = &theirs.settings.name;
@@ -653,7 +1224,7 @@ impl Tools<'_> {
         for words in [Some(new.why), new.who, new.text].into_iter().flatten() {
             words.lines().for_each(|line| what.push_str(&format!("\n+ {line}")));
         }
-        self.agent.ask(what, None).await?;
+        self.agent.ask_each(what, None, "keepsakes").await?;
         let kept = keepsakes.keep(new)?;
         self.agent.send(Command::Did(format!("added {kept} to {name}'s keepsakes")));
         Ok(format!("kept as {kept}"))
@@ -681,7 +1252,7 @@ impl Tools<'_> {
             None => rules.push(rule),
         }
         profile.change(Setting::Wake(rules))?;
-        Ok("the user said yes, and it counts from now on".into())
+        Ok(self.agent.tell("the user said yes, and it counts from now on"))
     }
 
     /// Changes the memory, so it doesn't look like someone else did.
@@ -714,15 +1285,159 @@ impl Tools<'_> {
         self.agent.shell(&self.profile, command).await
     }
 
+    /// By its ID, or the name the user sees.
+    fn project(&self, name: &str) -> io::Result<Project> {
+        let all = self.agent.home.projects()?;
+        let found = all.iter().find(|one| one.id == name).or(all.iter().find(|p| p.name == name));
+        found.cloned().ok_or_else(|| invalid("there's no project with that ID"))
+    }
+
+    fn list_projects(&self, only: Option<&str>) -> io::Result<String> {
+        let home = &self.agent.home;
+        let projects = match only {
+            Some(name) => vec![self.project(name)?],
+            None => home.projects()?,
+        };
+        if projects.is_empty() {
+            let none = "there are none yet. The user adds them in the Projects tab";
+            return Ok(self.agent.tell(none));
+        }
+        let (working, words) = (self.agent.workers.status(), self.agent.words());
+        let mut text = String::new();
+        for project in projects {
+            text.push_str(&format!("{}: {}\n", project.id, project.folder.display()));
+            let sessions = home.sessions(&project.id)?;
+            let most = if only.is_some() { sessions.len() } else { MOST_SESSIONS };
+            for session in sessions.iter().take(most) {
+                let is = |one: &&WorkStatus| one.project == project.id && one.session == session.id;
+                text.push_str(&say_session(session, working.iter().find(is), &words));
+                text.push('\n');
+            }
+            if sessions.len() > most {
+                text.push_str(&format!("- and {} older\n", sessions.len() - most));
+            }
+        }
+        Ok(text)
+    }
+
+    /// Only with "always". What a session does is up to the project's own permissions.
+    async fn may_steer(&self, what: String) -> io::Result<()> {
+        match self.profile.settings.access.ask {
+            Ask::Always => self.agent.ask_each(what, None, "project sessions").await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn start_session(
+        &self,
+        project: &str,
+        brief: &str,
+        engine: Option<&str>,
+        model: Option<&str>,
+    ) -> io::Result<String> {
+        let project = self.project(project)?;
+        let mut how = project.how.clone();
+        let engine = match engine {
+            None => how.engine,
+            Some("claude") => Coder::Claude,
+            Some("codex") => Coder::Codex,
+            Some(_) => return Err(invalid("the engine is \"claude\" or \"codex\"")),
+        };
+        if engine != how.engine {
+            how = How { engine, model: None, ..how };
+        }
+        how.model = model.map(String::from).or(how.model);
+        self.may_steer(format!("start a session in {}\n{brief}", project.name)).await?;
+        let session = self.agent.home.new_session(&project.id, how, brief)?;
+        drive::say(&self.agent.me()?, &project.id, &session, brief)?;
+        let title = brief.lines().next().unwrap_or_default();
+        self.agent.send(Command::Did(format!("started a session in {}: {title}", project.name)));
+        Ok(format!("it's working. Project: {}. Session: {session}", project.id))
+    }
+
+    async fn message_session(&self, project: &str, id: &str, text: &str) -> io::Result<String> {
+        let project = self.project(project)?;
+        let session = self.agent.home.session(&project.id, id)?;
+        let what = format!("tell the session \"{}\" in {}\n{text}", session.title, project.name);
+        self.may_steer(what).await?;
+        drive::say(&self.agent.me()?, &project.id, id, text)?;
+        let did = format!("messaged a session in {}: {}", project.name, session.title);
+        self.agent.send(Command::Did(did));
+        Ok("sent".into())
+    }
+
+    fn read_session(
+        &self,
+        project: &str,
+        id: &str,
+        from_line: Option<usize>,
+    ) -> io::Result<String> {
+        let home = &self.agent.home;
+        let project = self.project(project)?.id;
+        home.session(&project, id)?;
+        if !home.session_record(&project, id)?.exists() {
+            return Ok("nothing's been said there yet".into());
+        }
+        let record = Records::new(home.session_folder(&project, id)?);
+        match from_line {
+            Some(line) => record.read("chat", line),
+            None => record.end("chat"),
+        }
+    }
+
+    async fn use_key(&self, call: (&str, &Value)) -> io::Result<String> {
+        let arguments = call.1;
+        let given = |key: &str| arguments[key].as_str().unwrap_or_default();
+        let mut headers = vec![];
+        for line in given("headers").lines().filter(|line| !line.trim().is_empty()) {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| invalid(format!("\"{line}\" isn't a header")))?;
+            headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        }
+        let is_type = |(name, _): &(String, String)| name.eq_ignore_ascii_case("content-type");
+        if !given("body").is_empty() && !headers.iter().any(is_type) {
+            headers.push(("Content-Type".into(), "application/json".into()));
+        }
+        let method = if given("method").is_empty() { "GET" } else { given("method") };
+        let request = userkeys::Call {
+            method: method.into(),
+            address: given("address").into(),
+            headers,
+            body: given("body").into(),
+        };
+        let what = say_request(arguments);
+        self.may(what.clone(), &what, call).await?;
+        let used = format!("{}: {} {}", given("key"), method.to_uppercase(), given("address"));
+        self.agent.send(Command::Did(used));
+        let (home, id) = (self.agent.home.clone(), self.agent.id.clone());
+        let key = given("key").to_owned();
+        // On its own thread, because the keyring and the vault block.
+        let work = move || userkeys::send(&home, &id, &key, request);
+        let mut stops = self.agent.stops.subscribe();
+        let reply = tokio::select! {
+            reply = tokio::task::spawn_blocking(work) => reply.map_err(io::Error::other)??,
+            _ = stops.changed() => return Err(invalid("the user stopped it")),
+        };
+        Ok(say_reply(&reply))
+    }
+
     /// What a call would do, as the user would be asked about it. None if its arguments aren't
     /// enough to tell whether it's risky, or it never is.
     pub fn what(&self, name: &str, arguments: &Value) -> io::Result<Option<String>> {
         let access = &self.profile.settings.access;
         let given = |key: &str| arguments[key].as_str().unwrap_or_default();
+        let change = match name {
+            "write_file" => Some(access.write(given("path"), given("text"))?),
+            "edit_file" => Some(access.edit(given("path"), given("old"), given("new"))?),
+            _ => None,
+        };
+        if let Some(change) = change {
+            return Ok((!access.is_own(change.path())).then_some(change.summary));
+        }
         Ok(Some(match name {
-            "write_file" => access.write(given("path"), given("text"))?.summary,
-            "edit_file" => access.edit(given("path"), given("old"), given("new"))?.summary,
             "run_command" => format!("run a command\n{}", given("command")),
+            "use_key" => say_request(arguments),
             _ => {
                 let addons = self.profile.addons()?;
                 let used = addons.iter().find_map(|addon| {
@@ -741,6 +1456,7 @@ impl Tools<'_> {
         let required = |key: &str| {
             arguments[key].as_str().ok_or_else(|| invalid(format!("\"{key}\" is missing")))
         };
+        let helps = self.profile.settings.helps.is_some();
         let memory = || self.profile.memory().ok_or_else(|| invalid("you have no memory folder"));
         let keepsakes =
             || self.profile.keepsakes().ok_or_else(|| invalid("you have no keepsakes folder"));
@@ -765,10 +1481,12 @@ impl Tools<'_> {
             // Not in the list, because it's for the engine.
             CHECK => return Ok(vec![text(check::hook(self, arguments).await.to_string())]),
             "write_file" => {
+                self.writes(required("path")?)?;
                 self.change(access.write(required("path")?, required("text")?)?, call).await?;
                 return Ok(vec![text("saved")]);
             }
             "edit_file" => {
+                self.writes(required("path")?)?;
                 let change = access.edit(required("path")?, required("old")?, required("new")?)?;
                 self.change(change, call).await?;
                 return Ok(vec![text("saved")]);
@@ -785,13 +1503,58 @@ impl Tools<'_> {
                 }
                 return Box::pin(self.call(tool, &given)).await;
             }
+            "use_key" => {
+                required("key")?;
+                required("address")?;
+                return Ok(vec![text(self.use_key(call).await?)]);
+            }
             "run_command" => return Ok(vec![text(self.run(required("command")?, call).await?)]),
-            "try_addon" if builds_addons(&self.profile) => {
+            "list_projects" | "start_session" | "message_session" | "read_session"
+            | "stop_session"
+                if !access.projects =>
+            {
+                return Err(invalid("you can't use the user's projects"));
+            }
+            "list_projects" => return Ok(vec![text(self.list_projects(optional("project"))?)]),
+            "start_session" => {
+                let (project, brief) = (required("project")?, required("brief")?.trim());
+                if brief.is_empty() {
+                    return Err(invalid("\"brief\" is empty"));
+                }
+                let (engine, model) = (optional("engine"), optional("model"));
+                let done = self.start_session(project, brief, engine, model).await?;
+                return Ok(vec![text(done)]);
+            }
+            "message_session" => {
+                let (project, session) = (required("project")?, required("session")?);
+                let done = self.message_session(project, session, required("text")?).await?;
+                return Ok(vec![text(done)]);
+            }
+            "read_session" => {
+                let from = optional("from_line").map(|_| from_line()).transpose()?;
+                let said = self.read_session(required("project")?, required("session")?, from)?;
+                return Ok(vec![text(said)]);
+            }
+            "stop_session" => {
+                let (project, session) =
+                    (self.project(required("project")?)?, required("session")?);
+                let was = drive::stop(self.agent, &project.id, session)?;
+                let said = if was { "it's stopping" } else { "it wasn't doing anything" };
+                return Ok(vec![text(said)]);
+            }
+            "try_addon" if helps => {
                 return Ok(vec![text(self.try_addon(required("addon")?, call).await?)]);
             }
-            "turn_on_addon" if builds_addons(&self.profile) => {
+            "turn_on_addon" if helps => {
                 let done = self.turn_on_addon(required("addon")?, optional("wake_on")).await?;
                 return Ok(vec![text(done)]);
+            }
+            "get_helper" if helps => {
+                let (job, brief) = (required("job")?, required("brief")?.trim());
+                return Ok(vec![text(self.get_helper(job, brief, optional("source")).await?)]);
+            }
+            "report_back" if helps => {
+                return Ok(vec![text(self.report_back(required("text")?.trim()).await?)]);
             }
             "look_through_chats" if imports(&self.profile) => {
                 let from = optional("from").map_or(Ok(1), str::parse);
@@ -802,12 +1565,35 @@ impl Tools<'_> {
                 let done = self.bring_in_chats(required("path")?, required("which")?).await?;
                 return Ok(vec![text(done)]);
             }
+            "bring_in_notes" if imports(&self.profile) => {
+                let done = self.bring_in_notes(required("path")?).await?;
+                return Ok(vec![text(done)]);
+            }
+            "see_their_setup" if imports(&self.profile) => {
+                return Ok(vec![text(self.see_their_setup()?)]);
+            }
+            "bring_in_files" if imports(&self.profile) => {
+                let into = optional("into").unwrap_or_default();
+                return Ok(vec![text(self.bring_in_files(required("path")?, into).await?)]);
+            }
+            "bring_in_skill" if imports(&self.profile) => {
+                return Ok(vec![text(self.bring_in_skill(required("path")?).await?)]);
+            }
+            "bring_in_keys" if imports(&self.profile) => {
+                let done = self.bring_in_keys(required("path")?, optional("names")).await?;
+                return Ok(vec![text(done)]);
+            }
+            "look_in_another_folder" if imports(&self.profile) => {
+                let why = optional("why").unwrap_or_default();
+                let done = self.look_in_another_folder(required("folder")?, why).await?;
+                return Ok(vec![text(done)]);
+            }
             "bring_in_personality" if imports(&self.profile) => {
                 let done = self.bring_in_personality(required("text")?.trim()).await?;
                 return Ok(vec![text(done)]);
             }
             "bring_in_keepsake" if imports(&self.profile) => {
-                let file = optional("file").map(|file| access.file(file)).transpose()?;
+                let file = optional("file").map(|file| self.opens(file)).transpose()?;
                 if file.as_ref().is_some_and(|file| !file.is_file()) {
                     return Err(invalid("there's no such file"));
                 }
@@ -931,9 +1717,16 @@ impl Tools<'_> {
             "list_folder" => lines(access.list(required("path")?)?, "it's empty"),
             "read_file" => {
                 let path = required("path")?;
-                match picture(&access.file(path)?)? {
+                let real = self.opens(path)?;
+                match picture(&real)? {
                     Some(picture) => vec![picture],
-                    None => vec![text(access.read(path, from_line()?)?)],
+                    None => {
+                        let read = access.read(path, from_line()?)?;
+                        let addons = self.agent.home.addons_folder().canonicalize();
+                        let own = addons.is_ok_and(|addons| real.starts_with(addons));
+                        let hide = imports(&self.profile) && !own;
+                        vec![text(if hide { keys::hide(&real, read) } else { read })]
+                    }
                 }
             }
             "remember" => {
@@ -1007,6 +1800,24 @@ impl Tools<'_> {
     }
 }
 
+/// The answer to a request, as an agent reads it.
+fn say_reply(reply: &Reply) -> String {
+    const MOST: usize = 30_000;
+    let kind = reply.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+    let kind = kind.map_or("", |(_, kind)| kind.as_str());
+    let to = reply.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("location"));
+    let to = to.map(|(_, to)| format!("\nIt points to {to}, which wasn't followed."));
+    let body = match std::str::from_utf8(&reply.body) {
+        Ok(body) if body.len() > MOST => {
+            let end = body.floor_char_boundary(MOST);
+            format!("{}\n(the other {} bytes are left out)", &body[..end], body.len() - end)
+        }
+        Ok(body) => body.into(),
+        Err(_) => format!("({} bytes that aren't text)", reply.body.len()),
+    };
+    format!("{} {kind}{}\n\n{body}", reply.status, to.unwrap_or_default())
+}
+
 fn text(text: impl Into<String>) -> Value {
     json!({"type": "text", "text": text.into()})
 }
@@ -1017,6 +1828,19 @@ fn picture(file: &Path) -> io::Result<Option<Value>> {
 }
 
 /// Every argument is text: its name, what it's for, and whether it's needed.
+/// Puts the user's words into what a tool says about itself and its arguments.
+fn describe(tool: &mut Value, words: &Words) {
+    let say = |one: &mut Value| {
+        if let Some(about) = one["description"].as_str() {
+            one["description"] = words.tell(about).into();
+        }
+    };
+    say(tool);
+    if let Some(arguments) = tool["inputSchema"]["properties"].as_object_mut() {
+        arguments.values_mut().for_each(say);
+    }
+}
+
 fn tool(name: &str, description: &str, arguments: &[(&str, &str, bool)]) -> Value {
     let mut properties = json!({});
     for (name, description, _) in arguments {
@@ -1030,7 +1854,8 @@ fn tool(name: &str, description: &str, arguments: &[(&str, &str, bool)]) -> Valu
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::wire::Update;
+    use crate::wire::Do;
+    use crate::work::Workers;
     use chameleon_core::access::Access;
     use chameleon_core::helpers::Job;
     use chameleon_core::profile::{Cache, Home, MemoryStyle, NewAgent, Settings};
@@ -1049,6 +1874,7 @@ pub mod tests {
             addon_settings: Default::default(),
             skills: vec![],
             tools_off: vec![],
+            web: vec![],
             missed: Missed::Keep,
             pronouns: None,
             asleep: false,
@@ -1056,6 +1882,7 @@ pub mod tests {
             tell_time: false,
             background_review: false,
             can_edit_self: true,
+            effort: None,
             engine: EngineSettings::Claude { model: None },
             access,
             heartbeat: None,
@@ -1069,7 +1896,7 @@ pub mod tests {
             picture: None,
         })
         .unwrap();
-        Agent::start(home, "moth".into(), "chameleon".into())
+        Agent::start(home.clone(), "moth".into(), "chameleon".into(), Workers::new(home))
     }
 
     pub async fn call(agent: &Agent, name: &str, arguments: Value) -> (bool, Value) {
@@ -1087,7 +1914,7 @@ pub mod tests {
         fs::write(agent.received().join("leaf.png"), "png").unwrap();
 
         let list = answer(&agent, false, &json!({"id": 1, "method": "tools/list"})).await.unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9, "no file or shell tools");
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13, "no shell");
         assert!(
             answer(&agent, false, &json!({"method": "notifications/initialized"})).await.is_none()
         );
@@ -1207,7 +2034,183 @@ pub mod tests {
         let agent = agent(folder.path(), Access::default());
         assert!(!call(&agent, "run_command", json!({"command": "echo hi"})).await.0);
         assert!(!call(&agent, "read_file", json!({"path": "/etc/hostname"})).await.0);
-        assert!(!call(&agent, "write_file", json!({"path": "x", "text": "x"})).await.0);
+        assert!(!call(&agent, "write_file", json!({"path": "../x", "text": "x"})).await.0);
+        // Theirs, and nobody's asked.
+        assert!(call(&agent, "write_file", json!({"path": "art/x", "text": "x"})).await.0);
+        assert!(agent.profile().unwrap().own_folder().join("art/x").is_file());
+        assert!(!call(&agent, "bring_in_files", json!({"path": "/etc"})).await.0);
+    }
+
+    #[tokio::test]
+    async fn brings_everything_in() {
+        let folder = tempfile::tempdir().unwrap();
+        let agent = agent(folder.path(), Access::default());
+        let old = folder.path().join("old app");
+        for (file, words) in [
+            ("art/frog.svg", "<svg/>"),
+            ("art/.env", "KEY=abc123"),
+            (".env", "# Mine\nGOVEE_API_KEY=abc123\nMODE=fast\n"),
+            ("skills/Pond care/SKILL.md", "---\ndescription: Look after a pond\n---\nGently."),
+        ] {
+            fs::create_dir_all(old.join(file).parent().unwrap()).unwrap();
+            fs::write(old.join(file), words).unwrap();
+        }
+        let moth = agent.profile().unwrap();
+        let helper = agent.home.make_helper(Job::Import, &moth.id(), Some(&old)).unwrap();
+        assert!(helper.settings.access.own.is_none());
+        let helper = Agent::start(
+            agent.home.clone(),
+            helper.id(),
+            "chameleon".into(),
+            agent.workers.clone(),
+        );
+        let bring = async |name: &str, given: Value, asks: &str, allow: bool| {
+            let (mut updates, _) = helper.follow();
+            let answering = async {
+                loop {
+                    if let Ok(Update::Ask { ask, what, .. }) = updates.recv().await {
+                        assert!(what.contains(asks), "{what}");
+                        return helper.answer(ask, allow);
+                    }
+                }
+            };
+            let ((done, said), _) = tokio::join!(call(&helper, name, given), answering);
+            assert_eq!(done, allow, "{said}");
+            said.to_string()
+        };
+        let own = moth.own_folder();
+        let art = json!({"path": old.join("art"), "into": "from before"});
+        let asks = "copy 1 file, 1 KB, into Moth's own folder\n+ from before/art/frog.svg";
+        bring("bring_in_files", art.clone(), asks, false).await;
+        assert!(!own.join("from before").exists());
+        let said = bring("bring_in_files", art, asks, true).await;
+        assert!(said.contains("art/.env") && !own.join("from before/art/.env").exists(), "{said}");
+        assert!(own.join("from before/art/frog.svg").is_file());
+        for into in ["../..", "/tmp"] {
+            let out = json!({"path": old.join("art"), "into": into});
+            assert!(!call(&helper, "bring_in_files", out).await.0);
+        }
+        let skill = json!({"path": old.join("skills/Pond care")});
+        bring("bring_in_skill", skill, "add the skill pond-care", true).await;
+        let skills = agent.profile().unwrap().skills().unwrap();
+        assert_eq!(skills[0].about, "Look after a pond");
+
+        // Only names, and a no brings nothing.
+        let (listed, names) =
+            call(&helper, "bring_in_keys", json!({"path": old.join(".env")})).await;
+        let names = names.to_string();
+        assert!(listed && names.contains("GOVEE_API_KEY") && !names.contains("abc123"), "{names}");
+        let keys = json!({"path": old.join(".env"), "names": "GOVEE_API_KEY"});
+        let asks = "GOVEE_API_KEY, only for https://openapi.api.govee.com";
+        bring("bring_in_keys", keys, asks, false).await;
+        assert!(moth.keys().unwrap().is_empty());
+
+        let (_, setup) = call(&helper, "see_their_setup", json!({})).await;
+        let setup = setup.to_string();
+        assert!(setup.contains("pond-care") && setup.contains("(from before)"), "{setup}");
+        assert!(setup.contains("Heartbeat: off") && setup.contains("Keys: none"), "{setup}");
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_all_is_only_for_that_kind_and_that_chat() {
+        let folder = tempfile::tempdir().unwrap();
+        let mine = folder.path().join("mine");
+        fs::create_dir(&mine).unwrap();
+        let access = Access { folders: vec![mine.clone()], shell: true, ..Access::default() };
+        let agent = agent(folder.path(), access);
+        let asked = async |name: &str, given: Value, kind: &str| {
+            let (mut updates, _) = agent.follow();
+            let answering = async {
+                loop {
+                    if let Ok(Update::Ask { ask, all, .. }) = updates.recv().await {
+                        assert_eq!(all.as_deref(), Some(kind));
+                        return agent.take(Do::Answer { ask, allow: true, all: true });
+                    }
+                }
+            };
+            assert!(tokio::join!(call(&agent, name, given), answering).0.0);
+        };
+        let run = json!({"command": "echo hi"});
+        asked("run_command", run.clone(), "commands").await;
+        assert!(call(&agent, "run_command", run.clone()).await.0, "it didn't ask again");
+        let write = json!({"path": mine.join("a.txt"), "text": "hi"});
+        asked("write_file", write, "file changes").await;
+        assert_eq!(agent.status().allowed, ["commands", "file changes"]);
+        agent.take(Do::Fresh);
+        assert!(agent.status().allowed.is_empty());
+        asked("run_command", run, "commands").await;
+    }
+
+    #[tokio::test]
+    async fn helpers_make_addons_and_get_each_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = agent(folder.path(), Access::default()).home.clone();
+        // Nothing real answers.
+        let file = home.open("moth").unwrap().folder.join("profile.toml");
+        let real = fs::read_to_string(&file).unwrap();
+        let fake = "kind = \"provider\"\nprovider = \"nobody\"\nmodel = \"none\"";
+        fs::write(&file, real.replace("kind = \"claude\"", fake)).unwrap();
+        let old = folder.path().join("old app");
+        fs::create_dir_all(&old).unwrap();
+        let importer = home.make_helper(Job::Import, "moth", Some(&old)).unwrap();
+        assert!(matches!(importer.settings.engine, EngineSettings::Provider { .. }));
+        let running = tokio::spawn(crate::run(home.clone()));
+        while !matches!(crate::status(&home).await, Ok(Some(_))) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(crate::status(&home).await.unwrap().unwrap().outdated, Some(false));
+        // Beside the daemon's own, so its questions can be answered here.
+        let importer = Agent::start(
+            home.clone(),
+            importer.id(),
+            "chameleon".into(),
+            Workers::new(home.clone()),
+        );
+        let bring = async |name: &str, given: Value, asks: &str, allow: bool| {
+            let (mut updates, _) = importer.follow();
+            let answering = async {
+                loop {
+                    if let Ok(Update::Ask { ask, what, .. }) = updates.recv().await {
+                        assert!(what.contains(asks), "{what}");
+                        return importer.answer(ask, allow);
+                    }
+                }
+            };
+            let ((done, said), _) = tokio::join!(call(&importer, name, given), answering);
+            assert_eq!(done, allow, "{said}");
+            said.to_string()
+        };
+        let bell = home.addons_folder().join("bell");
+        let about = "name = \"Bell\"\nabout = \"Rings\"\nstart = \"echo ding\"\n";
+        let write = json!({"path": bell.join("addon.toml"), "text": about});
+        bring("write_file", write, "addon.toml", true).await;
+        let tried = bring("try_addon", json!({"addon": "bell"}), "echo ding", true).await;
+        assert!(tried.contains("ding"), "{tried}");
+        bring("turn_on_addon", json!({"addon": "bell"}), "turn on Bell for Moth", true).await;
+        assert_eq!(home.open("moth").unwrap().settings.addons, ["bell"]);
+        assert!(!call(&importer, "run_command", json!({"command": "ls"})).await.0);
+        let out = json!({"path": old.join("x"), "text": "x"});
+        assert!(!call(&importer, "write_file", out).await.0, "it's only for looking");
+
+        let get = json!({"job": "add-on", "brief": "Make a lamp."});
+        bring("get_helper", get.clone(), "Make a lamp.", false).await;
+        assert_eq!(home.helpers_of("moth").unwrap().len(), 1, "a no gets nobody");
+        let same = json!({"job": "import", "brief": "x", "source": old});
+        assert!(!call(&importer, "get_helper", same).await.0, "that's itself");
+        let said = bring("get_helper", get, "get an add-on helper for Moth", true).await;
+        assert!(said.contains("Moth's add-on helper is on it"), "{said}");
+        let maker = home.open("moth-s-add-on-helper").unwrap();
+        let waiting = |maker: &Profile| maker.settings.helps.clone().unwrap().asked_by;
+        assert_eq!(waiting(&maker), Some(importer.id.clone()));
+        let maker =
+            Agent::start(home.clone(), maker.id(), "chameleon".into(), Workers::new(home.clone()));
+        assert!(call(&maker, "report_back", json!({"text": "It glows."})).await.0);
+        assert!(!call(&maker, "report_back", json!({"text": "Hi!"})).await.0, "only once");
+        assert_eq!(waiting(&maker.profile().unwrap()), None);
+
+        let mut stop = crate::connect(&home, &Open::Stop).await.unwrap();
+        let _ = stop.next::<Update>().await;
+        running.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1221,7 +2224,7 @@ pub mod tests {
             folders: vec![mine.clone()],
             shell: true,
             ask: Ask::Never,
-            image: None,
+            ..Access::default()
         };
         let agent = agent(folder.path(), access);
         fs::create_dir_all(agent.received()).unwrap();
@@ -1230,8 +2233,10 @@ pub mod tests {
             let (_, said) = call(&agent, "run_command", json!({"command": command})).await;
             said[0]["text"].as_str().unwrap().to_owned()
         };
-        assert_eq!(run("pwd; echo hi > a.txt").await, format!("{}\n", mine.display()));
-        assert_eq!(fs::read_to_string(mine.join("a.txt")).unwrap(), "hi\n");
+        let own = agent.profile().unwrap().own_folder();
+        assert_eq!(run("pwd; echo hi > a.txt").await, format!("{}\n", own.display()));
+        assert_eq!(fs::read_to_string(own.join("a.txt")).unwrap(), "hi\n");
+        run(&format!("echo hi > '{}/a.txt'", mine.display())).await;
         let outside = agent.profile().unwrap().folder.join("profile.toml");
         assert!(run(&format!("cat '{}'", outside.display())).await.contains("No such file"));
         assert_eq!(run("cat /received/leaf.txt").await, "green");
@@ -1277,8 +2282,9 @@ pub mod tests {
                     }
                 }
             };
-            let writing = call(&agent, "write_file", json!({"path": "a.txt", "text": "hello"}));
-            let ((saved, _), ()) = tokio::join!(writing, answering);
+            let writing =
+                call(&agent, "write_file", json!({"path": mine.join("a.txt"), "text": "hello"}));
+            let ((saved, _), _) = tokio::join!(writing, answering);
             assert_eq!(saved, allow);
             assert_eq!(mine.join("a.txt").exists(), allow);
         }
@@ -1287,7 +2293,12 @@ pub mod tests {
         let moth = agent.profile().unwrap();
         moth.clone().change(Setting::Soul("Loud.".into())).unwrap();
         let helper = agent.home.make_helper(Job::Import, &moth.id(), Some(&mine)).unwrap();
-        let helper = Agent::start(agent.home.clone(), helper.id(), "chameleon".into());
+        let helper = Agent::start(
+            agent.home.clone(),
+            helper.id(),
+            "chameleon".into(),
+            agent.workers.clone(),
+        );
         for allow in [false, true] {
             let (mut updates, _) = helper.follow();
             let answering = async {
@@ -1303,6 +2314,64 @@ pub mod tests {
             let now = if allow { "Quiet." } else { "Loud." };
             assert_eq!(moth.soul().unwrap().trim(), now);
         }
+        // One yes to all of the keepsakes, until it's taken back.
+        let keep = async |title: &str| {
+            let new = json!({"title": title, "why": "x", "date": "2026-11-21"});
+            call(&helper, "bring_in_keepsake", new).await.0
+        };
+        let (mut updates, _) = helper.follow();
+        let answering = async {
+            loop {
+                if let Ok(Update::Ask { ask, all, .. }) = updates.recv().await {
+                    assert_eq!(all.as_deref(), Some("keepsakes"));
+                    return helper.take(Do::Answer { ask, allow: true, all: true });
+                }
+            }
+        };
+        let (kept, ()) = tokio::join!(keep("A photo"), answering);
+        assert!(kept && keep("Another").await);
+        let mut after = std::iter::from_fn(|| updates.try_recv().ok());
+        assert!(!after.any(|update| matches!(update, Update::Ask { .. })), "it didn't ask again");
+        helper.stop();
+        assert!(keep("Still").await, "stopping doesn't take it back");
+        assert_eq!(helper.status().allowed, ["keepsakes"]);
+        helper.take(Do::AskAgain);
+        let answering = async {
+            while !matches!(updates.recv().await, Ok(Update::Ask { .. })) {}
+            helper.stop();
+        };
+        assert!(!tokio::join!(keep("One more"), answering).0);
+        // Another folder, with a yes. What holds keys stays closed.
+        let other = folder.path().join("other");
+        fs::create_dir_all(other.join("art")).unwrap();
+        fs::write(other.join(".env"), "KEY=abc123").unwrap();
+        fs::write(other.join("art/frog.md"), "green").unwrap();
+        let frog = json!({"path": other.join("art/frog.md")});
+        assert!(!call(&helper, "read_file", frog.clone()).await.0);
+        let answering = async {
+            loop {
+                if let Ok(Update::Ask { ask, what, .. }) = updates.recv().await {
+                    assert!(what.starts_with("look in /") && what.contains("their art"), "{what}");
+                    return helper.answer(ask, true);
+                }
+            }
+        };
+        let ask = json!({"folder": other, "why": "their art"});
+        let ((opened, _), _) =
+            tokio::join!(call(&helper, "look_in_another_folder", ask), answering);
+        assert!(opened && call(&helper, "read_file", frog).await.0);
+        assert!(!call(&helper, "read_file", json!({"path": other.join(".env")})).await.0);
+        let change = json!({"path": other.join("art/frog.md"), "text": "red"});
+        assert!(!call(&helper, "write_file", change).await.0, "it's only for looking");
+        for (file, words) in
+            [(".env", "KEY=abc123"), ("config.yaml", "api_key: abc123\npet: frog\n")]
+        {
+            fs::write(mine.join(file), words).unwrap();
+        }
+        let read = async |file: &str| call(&helper, "read_file", json!({"path": file})).await;
+        assert!(!read(".env").await.0, "it holds keys");
+        let settings = read("config.yaml").await.1.to_string();
+        assert!(settings.contains("frog") && !settings.contains("abc123"), "{settings}");
         let not_theirs = call(&agent, "bring_in_personality", json!({"text": "x"})).await;
         assert!(!not_theirs.0, "only an import helper can");
 
@@ -1316,5 +2385,56 @@ pub mod tests {
         let ((ran, _), ()) = tokio::join!(running, stopping);
         assert!(!ran && !mine.join("b.txt").exists());
         assert_eq!(agent.status().asks, 0);
+    }
+
+    #[tokio::test]
+    async fn steers_sessions_and_hears_how_they_went() {
+        let folder = tempfile::tempdir().unwrap();
+        let access = Access { projects: true, ask: Ask::Never, ..Access::default() };
+        let agent = agent(folder.path(), access);
+        let pond = folder.path().join("Pond");
+        fs::create_dir(&pond).unwrap();
+        agent.home.add_project(&pond).unwrap();
+        let listed = async || {
+            let profile = agent.profile().unwrap();
+            list(&agent, profile).await.iter().any(|tool| tool["name"] == "start_session")
+        };
+        let job = json!({"project": "Pond", "brief": "Count the frogs\nAll of them", "model": "m"});
+        assert!(!listed().await, "projects are off");
+        assert!(!call(&agent, "start_session", job.clone()).await.0);
+        let mut config = Config::load(&agent.home).unwrap();
+        config.projects = true;
+        config.save(&agent.home).unwrap();
+        assert!(listed().await);
+
+        // Tests don't start engines, so it fails, and that's what they hear.
+        let (mut updates, _) = agent.follow();
+        let (worked, said) = call(&agent, "start_session", job.clone()).await;
+        assert!(worked, "{said}");
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(Update::Started { from, text, .. }) = updates.recv().await {
+                    return (from, text);
+                }
+            }
+        });
+        let (from, text) = heard.await.unwrap();
+        assert_eq!(from, "project");
+        assert!(text.contains("\"Count the frogs\" failed: tests don't start engines"), "{text}");
+        let sessions = agent.home.sessions("pond").unwrap();
+        assert_eq!(sessions[0].how.model.as_deref(), Some("m"));
+        assert_eq!(agent.home.project("pond").unwrap().how.model, None, "the user's own is kept");
+        let (_, all) = call(&agent, "list_projects", json!({})).await;
+        assert!(all[0]["text"].as_str().unwrap().contains(&sessions[0].id), "{all}");
+        let nothing = json!({"project": "pond", "session": sessions[0].id});
+        assert!(call(&agent, "stop_session", nothing.clone()).await.0);
+        let away = json!({"project": "../..", "session": "x"});
+        assert!(!call(&agent, "read_session", away).await.0);
+        let away = json!({"project": "pond", "session": "../../profiles"});
+        assert!(!call(&agent, "read_session", away).await.0);
+
+        let access = Access { ask: Ask::Never, ..Access::default() };
+        agent.profile().unwrap().change(Setting::Access(access)).unwrap();
+        assert!(!call(&agent, "start_session", job).await.0, "taking it away works at once");
     }
 }

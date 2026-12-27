@@ -7,18 +7,21 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod forget;
+pub mod limits;
 pub mod models;
 pub mod pi;
 mod session;
 pub mod work;
 
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::{fs, io};
+use std::{fmt, fs, io};
 
 pub use session::Session;
 
@@ -30,6 +33,8 @@ pub enum Event {
     Model(String),
     /// A piece of the reply.
     Text(String),
+    /// What they've said so far is whole, and they're about to say something else.
+    Break,
     /// The agent started using a tool.
     Tool(String),
     /// The same in a project, with what it's being used on.
@@ -50,12 +55,36 @@ pub enum Event {
     /// Something worth showing that isn't part of the reply.
     Notice(String),
     Usage(Usage),
+    Context(Context),
+    Refused(Refused),
     /// The reply is finished.
     Done,
     /// This reply failed. The engine may still take another message.
     Failed(String),
     /// The engine is gone.
     Exited(String),
+}
+
+/// A model's own safeguards stopped what it was writing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Refused {
+    /// Empty if the engine didn't say.
+    pub model: String,
+    /// The model that answers instead. Without one, the reply ends here, even if it ends with
+    /// [`Event::Done`].
+    pub to: Option<String>,
+    pub why: Option<String>,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let model = if self.model.is_empty() { "the model" } else { &self.model };
+        write!(f, "the safeguards of {model} stopped this reply")?;
+        if let Some(to) = &self.to {
+            write!(f, ", so {to} is answering instead")?;
+        }
+        self.why.iter().try_for_each(|why| write!(f, ": {why}"))
+    }
 }
 
 /// Tokens for one reply.
@@ -65,6 +94,21 @@ pub struct Usage {
     pub input: u64,
     pub cached: u64,
     pub output: u64,
+}
+
+/// How full the chat is, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Context {
+    pub used: u64,
+    /// None if the engine hasn't said.
+    pub most: Option<u64>,
+}
+
+impl Context {
+    /// None if there's nothing in it, which only means that the engine didn't say.
+    pub(crate) fn event(used: u64, most: Option<u64>) -> Option<Event> {
+        (used > 0).then_some(Event::Context(Context { used, most }))
+    }
 }
 
 /// What a protocol wants to happen next.
@@ -158,15 +202,31 @@ pub enum Engine {
     Pi(pi::Source),
 }
 
+/// An engine's own way onto the web.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Web {
+    Search,
+    Open,
+}
+
 /// What an engine needs to know about the agent it's running.
 #[derive(Debug, Clone)]
 pub struct Agent {
     pub instructions: String,
     pub model: Option<String>,
-    /// A program that gives the agent tools over MCP. Agents have no other tools yet.
+    /// How hard it thinks, in the engine's own word for it. None is the engine's default.
+    pub effort: Option<String>,
+    /// A program that gives the agent tools over MCP.
     pub tools: Option<ToolServer>,
+    /// The only tools of the engine's own it gets.
+    pub web: Vec<Web>,
     /// Keep the prompt cache for an hour or more, where the engine lets us choose.
     pub long_cache: bool,
+    /// Whether the engine saves this chat, so it can be carried on with later.
+    pub keep: bool,
+    /// The engine's own ID for a chat to carry on with.
+    pub resume: Option<String>,
     /// The folder the engine runs in.
     pub cwd: PathBuf,
     /// Where to put files the engine's program needs. Overwritten every time.
@@ -195,7 +255,7 @@ impl ToolServer {
 impl Engine {
     pub fn prepare(&self, agent: &Agent) -> io::Result<(Launch, Box<dyn Protocol>)> {
         Ok(match self {
-            Engine::Claude => (claude::launch(agent)?, Box::new(claude::Claude::default())),
+            Engine::Claude => (claude::launch(agent)?, Box::new(claude::Claude::new(agent))),
             Engine::Codex => (codex::launch(agent), Box::new(codex::Codex::new(agent.clone()))),
             Engine::Antigravity => {
                 (acp::antigravity(agent), Box::new(acp::Acp::new(agent.clone())))

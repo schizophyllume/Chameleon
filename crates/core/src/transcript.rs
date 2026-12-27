@@ -7,7 +7,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub struct Transcript(File);
+pub struct Transcript {
+    file: File,
+    name: String,
+}
 
 impl Transcript {
     /// Starts a new file named after the current time.
@@ -22,14 +25,24 @@ impl Transcript {
                     name = format!("{now}-{number}.jsonl");
                     number += 1;
                 }
-                result => return result.map(Transcript),
+                result => {
+                    let name = name.trim_end_matches(".jsonl").into();
+                    return result.map(|file| Transcript { file, name });
+                }
             }
         }
     }
 
     /// Carries on with a file, or starts it.
     pub fn open(path: &Path) -> io::Result<Transcript> {
-        File::options().append(true).create(true).open(path).map(Transcript)
+        let file = File::options().append(true).create(true).open(path)?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into();
+        Ok(Transcript { file, name })
+    }
+
+    /// The file's name, without the ending.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// Saved straight away, so a crash loses nothing.
@@ -39,7 +52,7 @@ impl Transcript {
         if !files.is_empty() {
             line["files"] = json!(files);
         }
-        self.0.write_all(format!("{line}\n").as_bytes())
+        self.file.write_all(format!("{line}\n").as_bytes())
     }
 }
 
@@ -119,6 +132,20 @@ impl Records {
             }
         }
         Ok(results)
+    }
+
+    /// The last part of a record, and which line that starts at.
+    pub fn end(&self, name: &str) -> io::Result<String> {
+        let lines = self.lines(name)?;
+        let mut size = 0;
+        let fits = lines.iter().rev().take_while(|line| {
+            size += line.len() + 2;
+            size <= MOST_BYTES
+        });
+        // Always one, as below.
+        let first = lines.len().saturating_sub(fits.count().max(1));
+        let text = self.read(name, first + 1)?;
+        Ok(if first == 0 { text } else { format!("(from line {})\n\n{text}", first + 1) })
     }
 
     /// One record, from a line on. Long ones come in parts.

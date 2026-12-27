@@ -4,6 +4,8 @@ use chameleon_core::profile::{EngineSettings, ExactModel};
 use chameleon_core::programs::Program;
 use chameleon_core::usage::Tokens;
 use chameleon_core::wake::Event;
+use chameleon_engine::Context;
+use chameleon_engine::limits::Limit;
 use chameleon_engine::models::Model;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +33,8 @@ pub enum Open {
     },
     /// Gets one [`Models`]. The model in `engine` is ignored. Without a `key`, uses the saved one.
     Models { engine: EngineSettings, key: Option<String> },
+    /// How much of the user's plan is used. Gets one [`Limits`]. The model in `engine` is ignored.
+    Limits { engine: EngineSettings },
     /// Gets one [`Status`].
     Status,
     /// Gets one [`Programs`].
@@ -39,6 +43,8 @@ pub enum Open {
     Switch { program: String, on: bool },
     /// Something happened. Gets one `Result<(), String>`.
     Wake { agent: String, event: Event },
+    /// One helper has something for another. Gets one `Result<(), String>`.
+    Tell { agent: String, from: String, text: String },
     /// Stops someone and deletes them for good, with their helpers. Gets one `Result<(), String>`.
     Delete { agent: String },
     /// Stops the daemon. Gets nothing.
@@ -49,19 +55,24 @@ pub enum Open {
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Do {
     /// `id` comes back in the updates about this message.
-    Say {
-        id: String,
-        text: String,
-        files: Vec<PathBuf>,
-    },
+    Say { id: String, text: String, files: Vec<PathBuf> },
     Answer {
         ask: u64,
         allow: bool,
+        /// Yes to the rest of them too, until a new chat, if it has an `all`.
+        #[serde(default)]
+        all: bool,
     },
     /// Stops the current reply, and any command it's running.
     Interrupt,
-    /// Forgets the current chat. The next message starts a new one.
+    /// Leaves the current chat. The next message starts a new one.
     Fresh,
+    /// Goes back to an earlier chat, by the name of its record.
+    PickUp { chat: String },
+    /// Starts their add-ons again, and looks for new tools and skills.
+    Reload,
+    /// Takes back every yes to all.
+    AskAgain,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +82,7 @@ pub enum Update {
     Hello {
         name: String,
         version: String,
+        /// Whether the next message belongs to a chat that's already begun.
         chatting: bool,
         /// Whether they're in the middle of a reply.
         #[serde(default)]
@@ -80,9 +92,11 @@ pub enum Update {
     Error {
         text: String,
     },
+    /// Another chat is the current one now.
+    PickedUp,
     /// The last one, if the agent was put to sleep, deleted or stopped.
     Ended,
-    /// The agent starts on a message. `from` is `you`, `heartbeat`, or what happened, such as
+    /// The agent starts on a message. `from` is `you`, `heartbeat`, `helper`, or what happened, such as
     /// `discord.mention`. Only the user's have an `id`.
     Started {
         id: Option<String>,
@@ -117,6 +131,9 @@ pub enum Update {
         /// Why this one, if only risky ones are asked about.
         #[serde(default)]
         why: Option<String>,
+        /// What a yes to all of them would be to, such as "commands".
+        #[serde(default)]
+        all: Option<String>,
     },
     /// `allowed` is None if nobody answered.
     Answered {
@@ -127,6 +144,7 @@ pub enum Update {
 
 /// Or why there's no list.
 pub type Models = Result<Vec<Model>, String>;
+pub type Limits = Result<Vec<Limit>, String>;
 pub type Programs = Result<Vec<ProgramStatus>, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +177,8 @@ pub struct Service {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Status {
     pub version: String,
+    /// Whether the program was replaced since this started. An older daemon doesn't know.
+    pub outdated: Option<bool>,
     pub agents: Vec<AgentStatus>,
     /// The sessions someone has opened since Chameleon started.
     #[serde(default)]
@@ -172,10 +192,13 @@ pub struct WorkStatus {
     pub session: String,
     pub state: State,
     pub asks: usize,
+    pub allowed: Vec<String>,
     pub problem: Option<String>,
     /// The exact model, once the engine has said.
     pub model: Option<String>,
     pub tokens: Tokens,
+    /// How full the current chat is, once the engine has said.
+    pub context: Option<Context>,
 }
 
 /// Anything an older daemon doesn't send gets its default.
@@ -186,6 +209,8 @@ pub struct AgentStatus {
     pub state: State,
     /// How many questions are waiting for the user.
     pub asks: usize,
+    /// What the user said yes to all of, in this chat.
+    pub allowed: Vec<String>,
     /// The last thing that went wrong, until something goes right.
     pub problem: Option<String>,
     pub heartbeat: Option<HeartbeatStatus>,
@@ -195,6 +220,8 @@ pub struct AgentStatus {
     pub model: Option<ExactModel>,
     /// Everything they've ever used.
     pub tokens: Tokens,
+    /// How full the current chat is, once the engine has said.
+    pub context: Option<Context>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

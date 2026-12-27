@@ -1,5 +1,6 @@
 // The Settings window. Each section is a name, an icon and a function that draws it.
 import { icon } from "./icons.js";
+import { keySettings } from "./keys.js";
 import { box, button, field, iconButton, invoke, make, pronounFields, toggle } from "./parts.js";
 import { programSettings } from "./programs.js";
 import { chosen, say } from "./say.js";
@@ -10,14 +11,20 @@ const dialog = document.getElementById("settings");
 function wordSettings(problem, changed) {
   const one = box("input", { value: chosen.agent, autocomplete: "off", maxLength: 40 });
   const many = box("input", { value: chosen.agents, autocomplete: "off", maxLength: 40 });
+  const you = box("input", { value: chosen.user, autocomplete: "off", maxLength: 40 });
   const example = make("p", "example");
+  const said = make("p", "example");
   let ownPlural = chosen.agents !== `${chosen.agent}s`;
   let saving;
-  const show = () => (example.textContent = say("“Make a new agent, or talk to one of your agents.”"));
+  const show = () => {
+    example.textContent = say("“Make a new agent, or talk to one of your agents.”");
+    said.textContent = `“This message is from your ${chosen.user}.”`;
+  };
   const update = () => {
     if (!ownPlural) many.value = one.value.trim() ? `${one.value.trim()}s` : "";
     chosen.agent = one.value.trim() || "agent";
     chosen.agents = many.value.trim() || "agents";
+    chosen.user = you.value.trim() || "user";
     show();
     changed();
     clearTimeout(saving);
@@ -28,12 +35,15 @@ function wordSettings(problem, changed) {
     ownPlural = Boolean(many.value.trim());
     update();
   });
+  you.addEventListener("input", update);
   show();
   return make("div", "stack",
     make("div", "pair", field("One of them", one), field("More than one", many)),
     example,
+    field(say("You, when agents hear about you"), you),
+    said,
     button("quiet-button", () => {
-      [one.value, many.value, ownPlural] = ["agent", "agents", false];
+      [one.value, many.value, you.value, ownPlural] = ["agent", "agents", "user", false];
       update();
     }, "Use the usual words"));
 }
@@ -103,6 +113,7 @@ function projectSettings(problem, changed) {
 const SECTIONS = {
   Look: ["look", lookSettings],
   You: ["person", youSettings],
+  Keys: ["key", keySettings],
   Projects: ["code", projectSettings],
   Programs: ["power", programSettings],
   Words: ["words", wordSettings],
@@ -111,30 +122,77 @@ const SECTIONS = {
 
 /** `changed` is called when something the rest of the window shows is different. */
 export function openSettings(changed, section = "Look") {
+  openPane("Settings", Object.entries(SECTIONS).map(([name, [picture, draw]]) =>
+    ({ id: name, name, icon: picture, draw: (problem) => draw(problem, changed) })), section);
+}
+
+/**
+ * A box with sections down the side. Each has an `id`, a `name`, an `icon`, and `draw`, which gets
+ * where to say what's wrong. `head` gives what's above them, `before` runs before another one opens,
+ * and `closed` after it all closes.
+ */
+export function openPane(label, sections, start, { head, before, closed } = {}) {
   const wrong = make("p", "wrong");
   wrong.setAttribute("role", "alert");
-  wrong.hidden = true;
   const problem = (error) => {
     wrong.textContent = String(error);
-    wrong.hidden = false;
+    wrong.hidden = !error;
   };
   const tabs = make("div", "sections");
   const page = make("div", "page");
-  const show = (name) => {
+  const saved = make("p", "saved", icon("check"), "Saved");
+  saved.setAttribute("role", "status");
+  /** Pages with something that isn't saved yet, for when they're opened again. */
+  const kept = new Map();
+  let now, inside, hiding;
+  let unsaved = false;
+  const show = (id) => {
+    if (unsaved && id !== now) kept.set(now, inside);
+    const section = sections.find((one) => one.id === id);
+    unsaved = kept.has(id);
+    inside = kept.get(id) ?? section.draw(problem);
+    kept.delete(id);
     wrong.hidden = true;
-    for (const tab of tabs.children) tab.setAttribute("aria-current", tab.dataset.name === name);
-    page.replaceChildren(make("h2", "", name), SECTIONS[name][1](problem, changed), wrong);
+    const focused = tabs.contains(document.activeElement);
+    tabs.replaceChildren(...(head ? [head()] : []), ...sections.map((one) => {
+      const tab = button("row", async () => {
+        await before?.(now);
+        show(one.id);
+      }, icon(one.icon), one.name);
+      tab.setAttribute("aria-current", one.id === id);
+      return tab;
+    }));
+    if (focused) tabs.querySelector('[aria-current="true"]').focus();
+    page.replaceChildren(make("h2", "", section.name), inside, wrong);
+    if (id !== now) page.scrollTop = 0;
+    now = id;
   };
-  tabs.append(...Object.entries(SECTIONS).map(([name, [picture]]) => {
-    const tab = button("row", () => show(name), icon(picture), name);
-    tab.dataset.name = name;
-    return tab;
-  }));
+  // Only a page with a Save button of its own has anything to lose.
+  const touched = ({ target }) => {
+    if (inside.querySelector(":scope > .main") && inside.contains(target) && !target.closest(".main")) unsaved = true;
+  };
+  page.addEventListener("input", touched);
+  page.addEventListener("click", (event) => event.target.closest("button") && touched(event));
   const close = iconButton("close", "Close settings", () => dialog.close());
   close.classList.add("dialog-close");
-  dialog.replaceChildren(tabs, page, close);
-  show(section);
+  dialog.setAttribute("aria-label", label);
+  dialog.replaceChildren(tabs, page, saved, close);
+  saved.hidden = true;
+  show(start);
+  // A click outside the box lands on the dialog itself.
+  dialog.onclick = (event) => event.target === dialog && !unsaved && dialog.close();
+  dialog.onclose = () => closed?.();
   dialog.showModal();
+  tabs.querySelector('[aria-current="true"]').focus();
+  return {
+    show, problem,
+    /** Draws the page again after something was saved, and says so. */
+    refresh() {
+      unsaved = false;
+      show(now);
+      saved.hidden = false;
+      clearTimeout(hiding);
+      hiding = setTimeout(() => (saved.hidden = true), 1800);
+    },
+  };
 }
-// A click outside the box lands on the dialog itself.
-dialog.addEventListener("click", (event) => event.target === dialog && dialog.close());

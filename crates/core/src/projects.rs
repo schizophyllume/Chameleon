@@ -128,9 +128,17 @@ impl Home {
         Ok(Session { id: id.into(), ..session })
     }
 
-    /// Makes a session for the first thing the user said, and returns its ID.
+    /// Makes a session for the first thing the user said, and returns its ID. The next one starts
+    /// the same way.
     pub fn start_session(&self, project: &str, how: How, said: &str) -> io::Result<String> {
-        let mut project = self.project(project)?;
+        let id = self.new_session(project, how.clone(), said)?;
+        self.save_project(&Project { how, ..self.project(project)? })?;
+        Ok(id)
+    }
+
+    /// The same, without changing how the user's next one starts.
+    pub fn new_session(&self, project: &str, how: How, said: &str) -> io::Result<String> {
+        let project = self.project(project)?;
         let now = jiff::ZonedDateTime::now();
         let base = now.strftime("%Y-%m-%dT%H-%M-%S").to_string();
         let mut id = base.clone();
@@ -145,10 +153,8 @@ impl Home {
         let first = said.lines().map(str::trim).find(|line| !line.is_empty());
         let title = first.unwrap_or("New session").chars().take(120).collect();
         let started = now.timestamp().as_second().try_into().unwrap_or(0);
-        let session = Session { id: id.clone(), title, started, chat: None, how: how.clone() };
+        let session = Session { id: id.clone(), title, started, chat: None, how };
         self.save_session(&project.id, &session)?;
-        project.how = how;
-        self.save_project(&project)?;
         Ok(id)
     }
 
@@ -181,6 +187,10 @@ mod tests {
         let first = home.start_session(&id, how.clone(), "\n Fix the reeds \nplease").unwrap();
         let second = home.start_session(&id, how.clone(), "").unwrap();
         assert_eq!(home.project(&id).unwrap().how, how, "the next one starts the same way");
+        let other = How { engine: Coder::Claude, model: None, freedom: Freedom::Look };
+        let quiet = home.new_session(&id, other, "").unwrap();
+        assert_eq!(home.project(&id).unwrap().how, how, "that one didn't change it");
+        home.remove_session(&id, &quiet).unwrap();
         let sessions = home.sessions(&id).unwrap();
         assert_eq!(sessions.iter().map(|s| &s.id).collect::<Vec<_>>(), [&second, &first]);
         assert_eq!(sessions[1].title, "Fix the reeds");

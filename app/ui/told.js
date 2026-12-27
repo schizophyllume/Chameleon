@@ -35,8 +35,10 @@ async function copyText(text) {
 /** Whose words a part is. */
 function whose({ by: { who, name }, usual, can_change, tools }) {
   if (tools.length) {
-    const off = tools.filter(({ on }) => on === false).length;
-    return off ? `${off} off` : "All on";
+    const web = tools.filter((tool) => tool.web);
+    const noWeb = web.length > 0 && web.every(({ on }) => !on);
+    const off = tools.filter((tool) => tool.on === false && !(noWeb && tool.web)).length;
+    return [off && `${off} off`, noWeb && "No web"].filter(Boolean).join(", ") || "All on";
   }
   if (who === "engine") return `Added by ${name}, can't be changed`;
   if (who === "addon") return "From the add-on";
@@ -50,7 +52,8 @@ function whose({ by: { who, name }, usual, can_change, tools }) {
  * Every part, each opening to its text. `change` gets its ID and new words, or null for the usual
  * ones, and gives whether that worked. `pages` opens where a part of the user's own is changed.
  * With `live`, words count as they're typed. `time` is whether every message says when it was
- * sent, and how to change that. `tools` is which ones are off, how to change that, and the engine.
+ * sent, and how to change that. `tools` is which ones are off, which web ones are on, how to change
+ * those, the engine, and when a change to the web ones starts.
  */
 export function toldFields({ load, change, pages, problem, live, time, tools }) {
   const list = make("div", "told", make("p", "quiet waiting", "Putting it together"));
@@ -82,13 +85,16 @@ export function toldFields({ load, change, pages, problem, live, time, tools }) 
     const notes = [
       filesOff && isOn("run_command") && refer("They can still get to files with run_command."),
       tools.kind === "antigravity" && "Antigravity's own tools can't be turned off.",
+      all.some(({ web }) => web) && refer(`They use the web without asking first, and a page can try to trick them.${tools.starts ? ` ${tools.starts}` : ""}`),
     ].filter(Boolean);
-    return [...all.map(({ name, about, on }) => {
+    return [...all.map(({ name, about, on, web }) => {
       if (on === null) return make("div", "", make("b", "", name), make("small", "", about));
       const made = toggle(name, about, on, async (now, input) => {
         input.disabled = true;
-        const off = [...tools.off.filter((one) => one !== name), ...(now ? [] : [name])];
-        if (await tools.changed(off)) tools.off = off;
+        // The web is off until it's turned on, and the rest are the other way around.
+        const [set, one, listed] = web ? ["web", web, now] : ["tools_off", name, !now];
+        const to = [...tools[set].filter((other) => other !== one), ...(listed ? [one] : [])];
+        if (await tools.changed(set, to)) tools[set] = to;
         await draw();
         list.querySelector(`[data-tool="${name}"]`)?.focus();
       });

@@ -1,6 +1,6 @@
 // How the window looks. Saved to ~/chameleon/theme.toml, which can be shared.
 import { icon } from "./icons.js";
-import { box, button, field, invoke, make } from "./parts.js";
+import { box, button, field, invoke, make, toggle } from "./parts.js";
 
 /** Without a colour of its own, Yes has the accent. */
 const ANSWERS = { yes: "", no: "#c93636" };
@@ -42,7 +42,7 @@ function apply() {
   set("--code-font", font(theme.code_font, "ui-monospace, monospace"));
 }
 
-function change(values, problem) {
+export function change(values, problem) {
   Object.assign(theme, values);
   apply();
   if (mistake) return;
@@ -167,8 +167,12 @@ export function fontFields(problem) {
 }
 
 /** Everything about the look, for Settings. */
-export function lookSettings(problem) {
-  const place = make("div", "stack", themeCards(problem), slider("corners", "Corners", 0, 26, problem), fontFields(problem));
+export function lookSettings(problem, changed) {
+  const place = make("div", "stack", themeCards(problem), slider("corners", "Corners", 0, 26, problem), fontFields(problem),
+    toggle("Show usage limits", "How much of your Claude and Codex plans is used, at the bottom left.", theme.limits, (limits) => {
+      change({ limits }, problem);
+      changed();
+    }));
   if (!mistake) return place;
   return make("div", "stack", make("p", "wrong", "Changes here won't be saved until your theme.toml is fixed."), place);
 }

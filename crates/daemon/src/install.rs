@@ -142,6 +142,24 @@ pub async fn install(home: &Home, part: Part, tell: Tell) -> io::Result<()> {
     }
 }
 
+/// Installs the vault, or takes it off with every key in it. The system asks for an admin's
+/// password.
+pub async fn vault(install: bool, tell: Tell) -> io::Result<()> {
+    let own = std::env::current_exe()?;
+    let program = own.with_file_name(chameleon_vault::PROGRAM);
+    if !program.is_file() {
+        return Err(invalid(format!("{} isn't there. Build Chameleon again", program.display())));
+    }
+    let step = if install { "install" } else { "remove" };
+    let Some(pkexec) = chameleon_engine::find("pkexec") else {
+        let program = program.display();
+        return Err(invalid(format!("run this in a terminal: sudo '{program}' {step}")));
+    };
+    let mut command = Command::new(pkexec);
+    command.arg(program).arg(step);
+    run(command, &tell).await
+}
+
 /// Opens the program's own sign-in. Chameleon never sees the login.
 pub async fn sign_in(part: Part, tell: Tell) -> io::Result<()> {
     let (name, args): (_, &[&str]) = match part {

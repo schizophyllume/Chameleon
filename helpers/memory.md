@@ -7,3 +7,5 @@ You help {user} build a memory for {agent}, another agent. When it works, you're
 5. Say in plain words what it does, what runs and when, and what it can't do. Then use `turn_on_addon`, which asks them.
 
 If {agent} has memories already, offer to bring them into the new one. Copy, never move.
+
+{others}

@@ -4,14 +4,19 @@
 
 use crate::work::{Freedom, Work, marked, short};
 use crate::{
-    Agent, CHECK, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text,
+    Agent, CHECK, Context, Event, Launch, Message, Protocol, Refused, Step, TOOL_SECONDS, Usage,
+    Web, count, text,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-/// Leaves out Claude Code's own tools and the user's Claude Code settings.
+const SEARCH: &str = "WebSearch";
+const OPEN: &str = "WebFetch";
+
+/// Leaves out Claude Code's own tools, except for the web, and the user's Claude Code settings.
 pub fn launch(agent: &Agent) -> io::Result<Launch> {
     let mut args: Vec<String> = [
         "-p",
@@ -20,14 +25,18 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
         "--verbose",
         "--include-partial-messages",
         "--replay-user-messages",
-        "--no-session-persistence",
         "--strict-mcp-config",
         "--permission-prompts=none",
         "--setting-sources=",
-        "--tools=",
     ]
     .map(String::from)
     .to_vec();
+    let web = agent.web.iter().map(|web| match web {
+        Web::Search => SEARCH,
+        Web::Open => OPEN,
+    });
+    let web = web.collect::<Vec<_>>().join(",");
+    args.push(format!("--tools={web}"));
     // Files, because Windows limits how long a command can be.
     let instructions = agent.scratch.join("instructions.md");
     fs::write(&instructions, &agent.instructions)?;
@@ -42,12 +51,21 @@ pub fn launch(agent: &Agent) -> io::Result<Launch> {
             args.push(format!("--settings={}", settings.display()));
             args.push("--permission-mode=auto".into());
         } else {
-            args.push("--allowedTools=mcp__chameleon".into());
+            args.push(format!("--allowedTools=mcp__chameleon,{web}").trim_end_matches(',').into());
         }
     }
     if let Some(model) = &agent.model {
         args.push(format!("--model={model}"));
     }
+    if !agent.keep {
+        args.push("--no-session-persistence".into());
+    }
+    if let Some(chat) = &agent.resume {
+        args.push(format!("--resume={chat}"));
+        // Otherwise it goes on with the instructions from when the chat began.
+        args.push("--system-prompt-snapshot=off".into());
+    }
+    args.extend(agent.effort.iter().map(|effort| format!("--effort={effort}")));
     Ok(Launch {
         program: "claude".into(),
         args,
@@ -77,6 +95,8 @@ fn hooks() -> Value {
 
 #[derive(Default)]
 pub struct Claude {
+    /// Whether it has yet to say it found an earlier chat.
+    looking: bool,
     /// Messages that joined the reply and haven't been read yet, by ID.
     joined: Vec<String>,
     last_id: u64,
@@ -88,6 +108,10 @@ pub struct Claude {
     /// Whether a joined message is about to start again what was stopped.
     stop_again: bool,
     usage: Usage,
+    /// Whether it said that safeguards stopped this reply.
+    refused: bool,
+    /// How much fits in the chat, once it has said.
+    most: Option<u64>,
 }
 
 fn said(message: &Message) -> Value {
@@ -100,6 +124,16 @@ fn said(message: &Message) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": content}})
 }
 
+const LOOK: &str = "look";
+const CONTEXT: &str = "context";
+
+/// The size in its replies can be more than it really lets a chat grow to, so this asks. It
+/// doesn't use any tokens.
+fn ask_context() -> Value {
+    json!({"type": "control_request", "request_id": CONTEXT,
+        "request": {"subtype": "get_context_usage", "detail": "summary"}})
+}
+
 fn interrupt() -> Step {
     Step::send(json!({"type": "control_request", "request_id": "stop",
         "request": {"subtype": "interrupt"}}))
@@ -107,12 +141,16 @@ fn interrupt() -> Step {
 
 impl Protocol for Claude {
     fn start(&mut self) -> Step {
+        if self.looking {
+            return Step::send(json!({"type": "control_request", "request_id": LOOK,
+                "request": {"subtype": "initialize"}}));
+        }
         // Claude Code says nothing until it gets a message.
         Step::event(Event::Ready)
     }
 
     fn prompt(&mut self, message: &Message) -> Step {
-        *self = Claude { last_id: self.last_id, ..Claude::default() };
+        *self = Claude { last_id: self.last_id, most: self.most, ..Claude::default() };
         Step::send(said(message))
     }
 
@@ -131,7 +169,9 @@ impl Protocol for Claude {
 
     fn join(&mut self, message: &Message, cut: bool) -> Step {
         self.last_id += 1;
-        let id = format!("00000000-0000-4000-8000-{:012x}", self.last_id);
+        // It skips a message with an ID that's already in the chat, even from before a restart.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let id = format!("{:08x}-0000-4000-8000-{:012x}", now as u32, self.last_id);
         self.cutting |= cut;
         let mut send = said(message);
         send["uuid"] = id.clone().into();
@@ -163,6 +203,16 @@ impl Protocol for Claude {
                 }
                 Step::default()
             }
+            // Chameleon knows what its own tools are used on.
+            Some("assistant") => {
+                let parts = message["message"]["content"].as_array().into_iter().flatten();
+                let web = parts.filter(|part| part["name"] == SEARCH || part["name"] == OPEN);
+                let using = web.map(|part| Event::Using {
+                    tool: text(&part["name"]),
+                    on: used_on(&part["input"], Path::new("")),
+                });
+                Step { send: vec![], events: using.chain(self.context(message)).collect() }
+            }
             // It repeats each message once it's been read.
             Some("user") if message["isReplay"] == true => {
                 let id = message["uuid"].as_str().unwrap_or_default();
@@ -179,12 +229,38 @@ impl Protocol for Claude {
                 self.tools = self.tools.saturating_sub(done);
                 Step::default()
             }
-            Some("system") if message["subtype"] == "init" => match message["model"].as_str() {
-                Some(model) => Step::event(Event::Model(model.into())),
-                None => Step::default(),
-            },
+            Some("control_response") if message["response"]["request_id"] == LOOK => {
+                self.looking = false;
+                Step::event(Event::Ready)
+            }
+            // One from before it could tell only says that it can't.
+            Some("control_response") if message["response"]["request_id"] == CONTEXT => {
+                let now = &message["response"]["response"];
+                self.most = now["maxTokens"].as_u64().or(self.most);
+                let event = Context::event(count(&now["totalTokens"]), self.most);
+                Step { send: vec![], events: event.into_iter().collect() }
+            }
+            Some("system") if message["subtype"] == "init" => {
+                let model = message["model"].as_str().map(|model| Event::Model(model.into()));
+                let chat = message["session_id"].as_str().map(|chat| Event::Chat(chat.into()));
+                let send = if self.most.is_none() { vec![ask_context()] } else { vec![] };
+                Step { send, events: model.into_iter().chain(chat).collect() }
+            }
             Some("system") if message["subtype"] == "api_retry" => {
                 Step::event(Event::Notice("Claude Code hit an error and is trying again".into()))
+            }
+            Some("system") if message["subtype"] == "model_refusal_no_fallback" => {
+                self.refused = true;
+                Step::event(Event::Refused(refused(message)))
+            }
+            // A "local" one was only for something on the side.
+            Some("system")
+                if message["subtype"] == "model_refusal_fallback"
+                    && message["scope"] != "local" =>
+            {
+                let to = text(&message["fallback_model"]);
+                let refused = Refused { to: Some(to.clone()), ..refused(message) };
+                Step { send: vec![], events: vec![Event::Refused(refused), Event::Model(to)] }
             }
             Some("result") => self.result(message),
             _ => Step::default(),
@@ -192,7 +268,29 @@ impl Protocol for Claude {
     }
 }
 
+fn refused(message: &Value) -> Refused {
+    let why = ["api_refusal_explanation", "api_refusal_category"];
+    let why = why.iter().find_map(|key| message[key].as_str()).map(String::from);
+    Refused { model: text(&message["original_model"]), to: None, why }
+}
+
 impl Claude {
+    pub fn new(agent: &Agent) -> Claude {
+        Claude { looking: agent.resume.is_some(), ..Claude::default() }
+    }
+
+    /// How full the chat is after one request.
+    fn context(&self, message: &Value) -> Option<Event> {
+        let usage = &message["message"]["usage"];
+        let parts = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        ];
+        Context::event(parts.iter().map(|part| count(&usage[part])).sum(), self.most)
+    }
+
     fn result(&mut self, message: &Value) -> Step {
         let usage = &message["usage"];
         let cached = count(&usage["cache_read_input_tokens"]);
@@ -205,14 +303,19 @@ impl Claude {
         let end = if !self.joined.is_empty() {
             // It goes straight on with the ones it hasn't read.
             self.stop_again = self.stopping;
-            Event::Text(if cut { "" } else { "\n\n" }.into())
+            if cut { Event::Text(String::new()) } else { Event::Break }
         } else if message["is_error"] == true {
             let reason = message["result"].as_str().map(String::from);
             Event::Failed(reason.unwrap_or_else(|| message["errors"].to_string()))
         } else {
             Event::Done
         };
-        Step { send: vec![], events: vec![Event::Usage(self.usage), end] }
+        // Older ones only say it here.
+        let said = std::mem::take(&mut self.refused);
+        let refused = message["stop_reason"] == "refusal" && !said;
+        let refused = refused.then(|| Event::Refused(Refused::default()));
+        let events = [Event::Usage(self.usage)].into_iter().chain(refused).chain([end]).collect();
+        Step { send: vec![ask_context()], events }
     }
 }
 
@@ -294,12 +397,7 @@ impl Protocol for Worker {
                     tool: text(&part["name"]),
                     on: used_on(&part["input"], &self.folder),
                 });
-                Step { send: vec![], events: using.collect() }
-            }
-            Some("system") if message["subtype"] == "init" => {
-                let mut step = self.claude.receive(message);
-                step.events.push(Event::Chat(text(&message["session_id"])));
-                step
+                Step { send: vec![], events: using.chain(self.claude.context(message)).collect() }
             }
             Some("system") if message["subtype"] == "compact_boundary" => Step::event(
                 Event::Notice("The chat got long, so Claude Code summed up the start of it".into()),
@@ -375,6 +473,51 @@ mod tests {
 
     fn read(step: &Step) -> Value {
         json!({"type": "user", "isReplay": true, "uuid": step.send[0]["uuid"], "message": {}})
+    }
+
+    #[test]
+    fn says_how_full_the_chat_is() {
+        let mut claude = Claude::default();
+        let init = json!({"type": "system", "subtype": "init"});
+        assert_eq!(claude.receive(&init).send, [ask_context()]);
+        let request = json!({"type": "assistant", "message": {"content": [], "usage":
+            {"input_tokens": 2, "cache_creation_input_tokens": 30,
+             "cache_read_input_tokens": 100, "output_tokens": 5}}});
+        let context = |used, most| Event::Context(Context { used, most });
+        assert_eq!(claude.receive(&request).events, [context(137, None)]);
+        let said = json!({"type": "control_response", "response": {"request_id": CONTEXT,
+            "response": {"totalTokens": 140, "maxTokens": 400}}});
+        assert_eq!(claude.receive(&said).events, [context(140, Some(400))]);
+        claude.prompt(&"next".into());
+        assert_eq!(claude.receive(&request).events, [context(137, Some(400))]);
+        assert!(claude.receive(&init).send.is_empty(), "it knows already");
+        assert_eq!(claude.receive(&result()).send, [ask_context()], "the chat has grown");
+        let old = json!({"type": "control_response", "response":
+            {"request_id": CONTEXT, "subtype": "error"}});
+        assert!(claude.receive(&old).events.is_empty());
+    }
+
+    #[test]
+    fn says_when_safeguards_stop_it() {
+        let mut claude = Claude::default();
+        let mut system = json!({"type": "system", "subtype": "model_refusal_no_fallback",
+            "original_model": "big", "api_refusal_category": "cyber",
+            "api_refusal_explanation": null});
+        let end = json!({"type": "result", "stop_reason": "refusal"});
+        let stopped = Refused { model: "big".into(), to: None, why: Some("cyber".into()) };
+        assert_eq!(stopped.to_string(), "the safeguards of big stopped this reply: cyber");
+        assert_eq!(claude.receive(&system).events, [Event::Refused(stopped.clone())]);
+        assert_eq!(claude.receive(&end).events.len(), 2, "it's said once");
+        let events = claude.receive(&end).events;
+        assert_eq!(events[1], Event::Refused(Refused::default()), "an older one");
+
+        system["subtype"] = "model_refusal_fallback".into();
+        system["fallback_model"] = "small".into();
+        let swapped = Refused { to: Some("small".into()), ..stopped };
+        let events = [Event::Refused(swapped), Event::Model("small".into())];
+        assert_eq!(claude.receive(&system).events, events);
+        system["scope"] = "local".into();
+        assert!(claude.receive(&system).events.is_empty());
     }
 
     #[test]

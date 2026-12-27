@@ -1,8 +1,10 @@
-//! The models a user can choose from, for setup and for changing an agent's model.
+//! The models a user can choose from, for setup and for changing an agent's model, and how much of
+//! their plan is used.
 
 use crate::agent::find_pi;
 use chameleon_core::profile::{EngineSettings, Home};
 use chameleon_core::secrets;
+use chameleon_engine::limits::{self, Limit};
 use chameleon_engine::models::{self, Model};
 use std::time::Duration;
 use std::{fs, io};
@@ -26,6 +28,17 @@ pub async fn list(
             let ask = move || endpoint(&url, key);
             tokio::task::spawn_blocking(ask).await.map_err(io::Error::other)?
         }
+    }
+}
+
+/// Empty for an engine that has none.
+pub async fn limits(home: &Home, engine: EngineSettings) -> io::Result<Vec<Limit>> {
+    let folder = home.run().join(format!("limits-{}", engine.kind()));
+    fs::create_dir_all(&folder)?;
+    match engine {
+        EngineSettings::Claude { .. } => limits::of_claude(&folder).await,
+        EngineSettings::Codex { .. } => limits::of_codex(&folder).await,
+        _ => Ok(vec![]),
     }
 }
 

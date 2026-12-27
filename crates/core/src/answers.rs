@@ -1,7 +1,7 @@
 //! What an add-on asks the user for, such as a key, and what they answered. Answers are in
 //! `profile.toml`. Secrets are in the system keyring, and the profile only says which entry.
 
-use crate::addons::Addon;
+use crate::addons::{Addon, Happening};
 use crate::files::invalid;
 use crate::secrets;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,14 @@ pub struct Asked {
     #[serde(default)]
     pub steps: Vec<String>,
     pub link: Option<Link>,
+    /// Shown as a part of this `people` or `channels` setting, instead of by itself.
+    #[serde(rename = "in")]
+    pub within: Option<String>,
+    /// Only shown under More.
+    #[serde(default)]
+    pub more: bool,
+    /// Only shown if this setting has something picked, or isn't "no".
+    pub needs: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -42,6 +50,12 @@ pub enum Kind {
     Choice,
     /// Any number of the options that `setup` finds.
     Pick,
+    /// The user's own ID there. Filled in if `setup` finds it.
+    You,
+    /// IDs, for who can reach them. `setup` can search for people by name.
+    People,
+    /// Which of the options they hear everything in. Elsewhere, it's only mentions.
+    Channels,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,7 +102,7 @@ impl Asked {
     }
 
     fn is_needed(&self) -> bool {
-        !self.optional && !matches!(self.kind, Kind::Choice | Kind::Pick)
+        !self.optional && matches!(self.kind, Kind::Text | Kind::Secret | Kind::SignIn)
     }
 }
 
@@ -135,6 +149,17 @@ impl Addon {
         let settings = self.about.settings.iter().filter(|asked| asked.is_needed());
         let mut lacking = settings.filter(|one| answers.get(&one.id).is_none_or(Answer::is_empty));
         lacking.next().map(|asked| asked.name.as_str())
+    }
+
+    /// Whether something can't happen, with how it's set up.
+    pub fn is_off(&self, event: &Happening, answers: &Answers) -> bool {
+        let needs = event.needs.as_ref();
+        needs.and_then(|id| self.about.settings.iter().find(|one| one.id == *id)).is_some_and(
+            |asked| match answers.get(&asked.id).filter(|answer| !answer.is_empty()) {
+                Some(answer) => *answer == Answer::One("no".into()),
+                None => asked.choices.first().is_none_or(|first| first.id == "no"),
+            },
+        )
     }
 
     /// `SETTING_...` for each one that's answered, for its commands.

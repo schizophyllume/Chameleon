@@ -11,7 +11,7 @@ use chameleon_core::transcript::Transcript;
 use chameleon_core::usage::Tokens;
 use chameleon_engine::work::Work;
 use chameleon_engine::{Event, Image, Message, Session, Usage};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,8 @@ const REST_AFTER: Duration = Duration::from_secs(30 * 60);
 
 enum Command {
     Do(Do),
+    /// Something an agent says there.
+    Say(Turn),
     Shutdown,
 }
 
@@ -44,6 +46,80 @@ struct Asks {
     last: u64,
     /// The engine's ID for each, and what it wants.
     waiting: BTreeMap<u64, (String, String)>,
+    /// What the user said yes to all of, in this session.
+    all: BTreeSet<String>,
+}
+
+/// What a yes to all would cover. None for a plan, which is only ever one.
+fn kind(what: &str) -> Option<String> {
+    let first = what.lines().next().unwrap_or_default();
+    Some(match first.split(' ').next()? {
+        "run" => "commands".into(),
+        "change" | "write" => "file changes".into(),
+        "read" => "reading".into(),
+        "open" => "web pages".into(),
+        "search" => "web searches".into(),
+        "use" => format!("uses of {}", first.strip_prefix("use ")?),
+        _ => return None,
+    })
+}
+
+/// Every session someone has opened since Chameleon started.
+pub struct Workers {
+    home: Home,
+    /// By project and session.
+    all: Mutex<BTreeMap<(String, String), Arc<Worker>>>,
+}
+
+impl Workers {
+    pub fn new(home: Home) -> Arc<Workers> {
+        Arc::new(Workers { home, all: Mutex::default() })
+    }
+
+    pub fn get(&self, project: &str, session: &str) -> io::Result<Arc<Worker>> {
+        if !Config::load(&self.home)?.projects {
+            return Err(io::Error::other("projects are off"));
+        }
+        let key = (project.to_owned(), session.to_owned());
+        let mut all = self.all.lock().unwrap();
+        if let Some(worker) = all.get(&key) {
+            return Ok(worker.clone());
+        }
+        let worker = Worker::start(self.home.clone(), key.0.clone(), key.1.clone())?;
+        all.insert(key, worker.clone());
+        Ok(worker)
+    }
+
+    pub fn status(&self) -> Vec<WorkStatus> {
+        self.all.lock().unwrap().values().map(|worker| worker.status()).collect()
+    }
+
+    /// Stops them all, and returns them for anyone who waits until they've finished.
+    pub fn rest(&self) -> Vec<Arc<Worker>> {
+        let all = std::mem::take(&mut *self.all.lock().unwrap());
+        all.values().for_each(|worker| worker.shut_down());
+        all.into_values().collect()
+    }
+
+    /// Stops a session and deletes it, or a whole project without one.
+    pub async fn drop_work(&self, project: &str, session: Option<&str>) -> io::Result<()> {
+        let mut going = vec![];
+        self.all.lock().unwrap().retain(|(theirs, id), worker| {
+            let stays = theirs != project || session.is_some_and(|session| session != id);
+            if !stays {
+                worker.shut_down();
+                going.push(worker.clone());
+            }
+            stays
+        });
+        for worker in going {
+            let _ = tokio::time::timeout(Duration::from_secs(8), worker.finished()).await;
+        }
+        match session {
+            Some(session) => self.home.remove_session(project, session),
+            None => self.home.remove_project(project),
+        }
+    }
 }
 
 impl Worker {
@@ -79,7 +155,10 @@ impl Worker {
 
     pub fn status(&self) -> WorkStatus {
         let mut status = self.status.lock().unwrap().clone();
-        status.asks = self.asks.lock().unwrap().waiting.len();
+        let asks = self.asks.lock().unwrap();
+        status.asks = asks.waiting.len();
+        status.allowed = asks.all.iter().cloned().collect();
+        drop(asks);
         status
     }
 
@@ -89,6 +168,11 @@ impl Worker {
 
     pub fn shut_down(&self) {
         let _ = self.commands.send(Command::Shutdown);
+    }
+
+    /// A message from an agent. `id` comes back in the updates about it.
+    pub fn say(&self, id: String, text: String) {
+        let _ = self.commands.send(Command::Say(Turn { id, text, files: vec![] }));
     }
 
     pub fn take(&self, request: Do) {
@@ -102,6 +186,7 @@ impl Worker {
             ask: *ask,
             what: what.clone(),
             why: None,
+            all: kind(what),
         };
         (self.updates.subscribe(), asks.waiting.iter().map(ask).collect())
     }
@@ -161,6 +246,8 @@ struct Current {
     id: Option<String>,
     said: String,
     stopping: Option<Instant>,
+    /// What stopped it, if that was the model's safeguards.
+    refused: Option<String>,
     usage: Usage,
     /// Until the engine is ready for it.
     unsent: Option<Turn>,
@@ -172,6 +259,7 @@ impl Current {
             id: turn.as_ref().map(|turn| turn.id.clone()),
             said: String::new(),
             stopping: None,
+            refused: None,
             usage: Usage::default(),
             unsent: turn,
         }
@@ -188,10 +276,17 @@ impl Life {
                     Some(Command::Do(Do::Say { id, text, files })) => {
                         self.queue.push_back(Turn { id, text, files });
                     }
-                    Some(Command::Do(Do::Answer { ask, allow })) => self.answer(ask, allow),
+                    Some(Command::Say(turn)) => self.queue.push_back(turn),
+                    Some(Command::Do(Do::Answer { ask, allow: true, all: true })) => {
+                        self.agree_to_all(ask);
+                    }
+                    Some(Command::Do(Do::Answer { ask, allow, .. })) => self.answer(ask, allow),
+                    Some(Command::Do(Do::AskAgain)) => {
+                        self.worker.asks.lock().unwrap().all.clear();
+                    }
                     Some(Command::Do(Do::Interrupt)) => self.stop(),
-                    // A new session is a new chat.
-                    Some(Command::Do(Do::Fresh)) => {}
+                    // A new session is a new chat, and its tools are the engine's own.
+                    Some(Command::Do(Do::Fresh | Do::PickUp { .. } | Do::Reload)) => {}
                     Some(Command::Shutdown) | None => {
                         self.finish(Some("stopped".into()));
                         self.rest().await;
@@ -224,18 +319,30 @@ impl Life {
                 self.remember(Some(chat));
             }
             Event::Text(text) => {
-                self.busy().said.push_str(&text);
+                let current = self.busy();
+                current.said.push_str(&text);
+                // It went on after all.
+                current.refused = None;
                 self.worker.update(Update::Text { text });
             }
+            Event::Break => self.event(Event::Text("\n\n".into())),
             Event::Tool(name) => self.using(name, String::new()),
             Event::Using { tool, on } => self.using(tool, on),
             Event::Ask { id, what } => {
                 self.busy();
                 let mut asks = self.worker.asks.lock().unwrap();
+                let all = kind(&what);
+                if all.as_ref().is_some_and(|all| asks.all.contains(all)) {
+                    drop(asks);
+                    if let Some(live) = &mut self.live {
+                        live.session.answer(&id, true);
+                    }
+                    return;
+                }
                 asks.last += 1;
                 let ask = asks.last;
                 asks.waiting.insert(ask, (id, what.clone()));
-                self.worker.update(Update::Ask { ask, what, why: None });
+                self.worker.update(Update::Ask { ask, what, why: None, all });
             }
             Event::Unask(id) => {
                 let mut asks = self.worker.asks.lock().unwrap();
@@ -252,6 +359,13 @@ impl Life {
                 }
                 self.worker.update(Update::Usage { input, cached, output });
             }
+            Event::Context(now) => self.worker.status.lock().unwrap().context = Some(now),
+            Event::Refused(refused) if refused.to.is_some() => {
+                self.write_down();
+                self.record("problem", &refused.to_string(), &[]);
+                self.worker.note(refused.to_string());
+            }
+            Event::Refused(refused) => self.busy().refused = Some(refused.to_string()),
             Event::Done => self.finish(None),
             Event::Failed(reason) => {
                 self.finish(Some(reason));
@@ -356,7 +470,7 @@ impl Life {
         let How { engine, model, freedom } = now.how.clone();
         let looking = now.chat.is_some();
         let (launch, protocol) = engine.prepare(Work { folder, model, freedom, resume: now.chat });
-        let session = Session::start(launch, protocol).await?;
+        let session = crate::start_engine(launch, protocol).await?;
         self.live = Some(Live { session, record, how: now.how, user, ready: false, looking });
         Ok(())
     }
@@ -389,7 +503,8 @@ impl Life {
         self.write_down();
         let Some(current) = self.current.take() else { return };
         let was_asked = current.stopping.is_some();
-        let problem = if was_asked { Some("stopped".to_owned()) } else { problem };
+        let problem =
+            if was_asked { Some("stopped".to_owned()) } else { problem.or(current.refused) };
         if let Some(problem) = &problem {
             self.record("problem", problem, &[]);
         }
@@ -420,6 +535,21 @@ impl Life {
             tokens.save(&folder)?;
         }
         Ok(tokens)
+    }
+
+    /// Yes to this, and to everything of its kind.
+    fn agree_to_all(&mut self, ask: u64) {
+        let same: Vec<_> = {
+            let mut asks = self.worker.asks.lock().unwrap();
+            let all = asks.waiting.get(&ask).and_then(|(_, what)| kind(what));
+            asks.all.extend(all.clone());
+            let waiting = asks.waiting.iter();
+            let same = |(its, (_, what)): &(&u64, &(String, String))| {
+                **its == ask || (all.is_some() && kind(what) == all)
+            };
+            waiting.filter(same).map(|(ask, _)| *ask).collect()
+        };
+        same.into_iter().for_each(|ask| self.answer(ask, true));
     }
 
     fn answer(&mut self, ask: u64, allow: bool) {

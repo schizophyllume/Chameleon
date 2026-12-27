@@ -61,16 +61,31 @@ pub struct Access {
     pub reach: Reach,
     /// What the container is made from. None is [`IMAGE`].
     pub image: Option<String>,
-    /// Folders they can use. Relative paths start in the first one.
+    /// The user's folders that they can use.
     pub folders: Vec<PathBuf>,
+    /// A folder of their own, which they can always use. It's where relative paths and commands
+    /// start. Helpers don't have one.
+    #[serde(skip)]
+    pub own: Option<PathBuf>,
     /// Whether they can run commands.
     pub shell: bool,
+    /// Whether they can start and steer sessions in the user's projects. Those answer to the
+    /// project's own permissions, and run outside any container.
+    pub projects: bool,
     pub ask: Ask,
 }
 
 impl Default for Access {
     fn default() -> Self {
-        Access { reach: Reach::Trust, image: None, folders: vec![], shell: false, ask: Ask::Always }
+        Access {
+            reach: Reach::Trust,
+            image: None,
+            folders: vec![],
+            own: None,
+            shell: false,
+            projects: false,
+            ask: Ask::Always,
+        }
     }
 }
 
@@ -81,7 +96,18 @@ impl Access {
 
     /// Whether they have the file tools.
     pub fn files(&self) -> bool {
-        self.reach == Reach::Everything || !self.folders.is_empty()
+        self.reach == Reach::Everything || self.all().next().is_some()
+    }
+
+    /// Their own folder, then the user's.
+    pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        self.own.iter().chain(&self.folders)
+    }
+
+    /// Whether something is in their own folder, where they can do what they like.
+    pub fn is_own(&self, path: &Path) -> bool {
+        let own = self.own.as_ref().and_then(|own| fs::canonicalize(own).ok());
+        own.is_some_and(|own| path.starts_with(own))
     }
 
     pub fn image(&self) -> &str {
@@ -90,7 +116,7 @@ impl Access {
 
     /// Where relative paths and commands start.
     pub fn start(&self) -> Option<PathBuf> {
-        self.folders.first().cloned().or_else(std::env::home_dir)
+        self.all().next().cloned().or_else(std::env::home_dir)
     }
 
     /// The real path of a file the agent named. An error if it's outside their folders,
@@ -100,16 +126,16 @@ impl Access {
             let start = self.start().ok_or_else(|| invalid("can't find the home folder"))?;
             return real_path(&start.join(path));
         }
-        let Some(first) = self.folders.first() else {
+        let Some(first) = self.all().next() else {
             return Err(invalid("you can't use any folders"));
         };
         let real = real_path(&first.join(path))?;
-        for folder in &self.folders {
+        for folder in self.all() {
             if fs::canonicalize(folder).is_ok_and(|folder| real.starts_with(folder)) {
                 return Ok(real);
             }
         }
-        let folders: Vec<_> = self.folders.iter().map(|f| f.display().to_string()).collect();
+        let folders: Vec<_> = self.all().map(|f| f.display().to_string()).collect();
         Err(invalid(format!("that's outside the folders you can use: {}", folders.join(", "))))
     }
 
@@ -201,6 +227,11 @@ pub struct Change {
 }
 
 impl Change {
+    /// The real path of what changes.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Refuses if the file changed while the user was deciding.
     pub fn make(self) -> io::Result<()> {
         if read_if_there(&self.path)? != self.before {
@@ -283,6 +314,20 @@ mod tests {
         assert!(access.write("../new.txt", "x").is_err());
         assert!(access.list("..").is_err());
         assert!(Access::default().read("x", 1).is_err());
+    }
+
+    #[test]
+    fn their_own_folder_comes_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path().join("own");
+        fs::create_dir(&own).unwrap();
+        let access = Access { own: Some(own.clone()), ..access(folder.path()) };
+        let is_own = |path: &str| access.is_own(access.write(path, "x").unwrap().path());
+        assert!(is_own("art/frog.svg"));
+        assert!(!is_own(folder.path().join("mine/a.txt").to_str().unwrap()));
+        assert!(access.write("../private.txt", "x").is_err());
+        assert_eq!(access.start(), Some(own));
+        assert!(Access { folders: vec![], ..access }.files());
     }
 
     #[cfg(unix)]

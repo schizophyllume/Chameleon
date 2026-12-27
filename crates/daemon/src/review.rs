@@ -6,7 +6,7 @@ use chameleon_core::files::{self, invalid};
 use chameleon_core::instructions;
 use chameleon_core::profile::Profile;
 use chameleon_core::transcript::Records;
-use chameleon_engine::{Event, Message, Session, ToolServer, Usage};
+use chameleon_engine::{Event, Message, ToolServer, Usage};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -96,7 +96,7 @@ pub async fn run(agent: &Agent, program: &Path) -> io::Result<(bool, Usage)> {
     };
     let prepared = tokio::task::spawn_blocking(prepare).await.map_err(io::Error::other)?;
     let (launch, protocol) = prepared?;
-    let mut session = Session::start(launch, protocol).await?;
+    let mut session = crate::start_engine(launch, protocol).await?;
     let mut usage = Usage::default();
     let message = Message::from(&*format!("The chat:\n\n{}", unread.text));
     let read = async {

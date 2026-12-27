@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 chameleon-engine = { path = "../engine" }
+chameleon-vault = { path = "../vault" }
 jiff = "1"
 keyring = "4"
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"

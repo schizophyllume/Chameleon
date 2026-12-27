@@ -1,7 +1,9 @@
 // Turning add-ons and skills on, finding more, and filling in what an add-on needs.
+import { isOff } from "./extras.js";
 import { icon } from "./icons.js";
-import { box, button, field, iconButton, invoke, make, toggle } from "./parts.js";
+import { box, button, iconButton, invoke, make, toggle } from "./parts.js";
 import { closePopUp, popUp } from "./popup.js";
+import { channelsField, peopleField, pickField } from "./reach.js";
 import { refer, say } from "./say.js";
 
 const { Channel } = window.__TAURI__.core;
@@ -124,52 +126,81 @@ function addonForm(addon, now, agent, done) {
   const openLink = (url) => invoke("open_link", { url }).catch(problem);
   const news = make("div", "stack");
   news.hidden = true;
-  /** What each setting shows once the add-on has looked. */
+  /** What there is to pick from, by setting, once the add-on has looked. */
   const found = {};
-  const finds = {};
-  let you = null;
+  /** What to draw again when that changes. */
+  const redraw = [];
+  /** Who the user is there, if setup found it. */
+  let owner = null;
+  const yours = addon.settings.find(({ kind }) => kind === "you");
+  const me = () => (yours && answers[yours.id]) || owner?.id;
+  /** The allow list, which other settings can go by too. */
+  let allowed = null;
 
-  const isNeeded = ({ kind, optional }) => !optional && !["choice", "pick"].includes(kind);
+  const isNeeded = ({ kind, optional }) => !optional && ["text", "secret", "sign-in"].includes(kind);
   const lacking = (except) => addon.settings.find((asked) => asked.id !== except && isNeeded(asked) && !answers[asked.id]?.length);
+  /** What it needs before anything else makes sense. Folds away once it works. */
+  const first = make("div", "stack");
+  const rest = make("div", "stack");
+  rest.hidden = !isOn && Boolean(lacking());
+  first.hidden = isOn;
   /** Runs its setup. `signIn` is the setting whose button was pressed. */
   async function check(signIn) {
     if (!addon.commands.length || lacking(signIn)) return;
     const mine = ++checks;
     problem("");
-    const lines = [];
+    const says = [];
+    const more = [];
     const waiting = make("p", "quiet waiting", signIn ? "Waiting for your browser" : "Checking");
     news.replaceChildren(waiting);
     news.hidden = false;
     const told = new Channel();
-    told.onmessage = ({ says, note, link, open, options, you: owner, signed_in }) => {
+    told.onmessage = (one) => {
       if (mine !== checks) return;
-      if (says) lines.push(make("p", "good", icon("check"), says));
-      if (note) lines.push(make("small", "", refer(note)));
-      if (link) lines.push(button("quiet-button", () => openLink(link.url), icon("cloud"), refer(link.name)));
-      if (signed_in) answers[signed_in] = `new ${Date.now()}`;
-      if (open) waiting.replaceWith(make("div", "setting-up", make("b", "", "Waiting for you to sign in"),
-        make("div", "chips", button("main", () => openLink(open), icon("cloud"), "Open in the browser"), copyButton(open, "Copy the address"))));
-      if (owner) {
-        you = owner;
-        drawWho();
-      }
-      for (const [id, all] of Object.entries(options ?? {})) {
-        found[id] = all;
-        finds[id]?.();
-      }
+      if (one.says) says.push(make("span", "good", icon("check"), one.says));
+      if (one.note) more.push(make("small", "", refer(one.note)));
+      if (one.link) says.push(button("quiet-button", () => openLink(one.link.url), icon("plus"), refer(one.link.name)));
+      if (one.signed_in) answers[one.signed_in] = `new ${Date.now()}`;
+      if (one.open) waiting.replaceWith(make("div", "setting-up", make("b", "", "Waiting for you to sign in"),
+        make("div", "chips", button("main", () => openLink(one.open), icon("cloud"), "Open in the browser"), copyButton(one.open, "Copy the address"))));
+      if (one.you) owner = one.you;
+      Object.assign(found, one.options);
+      if (one.you || one.options) for (const act of redraw) act();
     };
+    let works = true;
     try {
       await invoke("check_addon", { form: now.form, number: mine, agent: agent ?? null, addon: addon.id, answers, signIn: signIn ?? null, told });
     } catch (error) {
+      works = false;
       if (mine === checks) problem(error);
     }
     if (mine !== checks) return;
-    news.replaceChildren(...lines);
-    news.hidden = !lines.length;
     if (signIn) signs[signIn]?.();
+    const isDone = works && says.length > 0 && !lacking();
+    first.hidden = isDone || !first.childElementCount;
+    if (works && !lacking()) rest.hidden = false;
+    const change = iconButton("edit", `Change the ${addon.settings.find(isNeeded)?.name}`, () => {
+      first.hidden = !first.hidden;
+      first.querySelector("input")?.focus();
+    });
+    news.replaceChildren(...(says.length ? [make("div", "connected", ...says, ...(isDone && addon.settings.some(isNeeded) ? [change] : []))] : []), ...more);
+    news.hidden = !news.childElementCount;
   }
   const signs = {};
+  const search = async (name) => {
+    try {
+      const said = await invoke("search_addon", { form: now.form, agent: agent ?? null, addon: addon.id, answers, name });
+      return said.flatMap(({ options }) => Object.values(options ?? {}).flat());
+    } catch (error) {
+      problem(error);
+      return [];
+    }
+  };
 
+  /** Settings shown as part of another. */
+  const within = (asked) => addon.settings.filter((one) => one.in === asked.id);
+  /** What stops it from being saved, in words. */
+  const checked = [];
   const inputs = {
     text(asked) {
       const input = box("input", { value: answers[asked.id] ?? "", autocomplete: "off", spellcheck: false });
@@ -177,17 +208,48 @@ function addonForm(addon, now, agent, done) {
       input.addEventListener("change", () => check());
       return input;
     },
+    you(asked) {
+      const input = box("input", { value: answers[asked.id] ?? "", autocomplete: "off", spellcheck: false });
+      input.addEventListener("input", () => (answers[asked.id] = input.value.trim()));
+      redraw.push(() => {
+        if (!answers[asked.id] && document.activeElement !== input) input.value = answers[asked.id] = owner?.id ?? "";
+      });
+      checked.push(() => (!answers[asked.id] && addon.settings.some(({ id, kind }) => kind === "choice" && answers[id] === "you") ? "\"Only you\" needs your user ID." : ""));
+      return input;
+    },
+    people(asked) {
+      const parts = within(asked);
+      allowed = peopleField({
+        asked, answers, found, me, search, who: parts.find(({ id }) => id === "who"), roles: parts.filter(({ kind }) => kind === "pick"),
+      });
+      redraw.push(allowed.draw);
+      checked.push(allowed.lacks);
+      return allowed.place;
+    },
+    channels(asked) {
+      const parts = within(asked);
+      const made = channelsField({
+        asked, answers, found, changed: () => drawLinked(), lend: allowed?.lend,
+        servers: parts.find(({ id }) => id === "servers"), only: parts.find(({ id }) => id === "only"), others: parts.filter(({ kind }) => kind === "choice"),
+      });
+      redraw.push(made.draw);
+      checked.push(made.lacks);
+      return made.place;
+    },
     secret(asked) {
       const input = box("input", { type: "password", autocomplete: "off", placeholder: answers[asked.id] ? "Saved" : "Paste it here" });
-      input.addEventListener("input", () => (answers[asked.id] = input.value.trim() || saved[asked.id] || ""));
+      input.addEventListener("input", (event) => {
+        answers[asked.id] = input.value.trim() || saved[asked.id] || "";
+        if (event.inputType === "insertFromPaste") check();
+      });
       input.addEventListener("change", () => check());
       return input;
     },
     "sign-in"(asked) {
       const words = make("span");
       const act = button("main", () => {
-        const first = lacking(asked.id);
-        return first ? problem(`First, the ${first.name}.`) : check(asked.id);
+        const needs = lacking(asked.id);
+        return needs ? problem(`First, the ${needs.name}.`) : check(asked.id);
       }, icon("key"), words);
       signs[asked.id] = () => {
         words.textContent = answers[asked.id] ? "Sign in again" : "Sign in";
@@ -202,6 +264,7 @@ function addonForm(addon, now, agent, done) {
         const chip = button("chip", () => {
           answers[asked.id] = id;
           draw();
+          drawLinked();
           chips.children[at].focus();
         }, refer(name));
         chip.setAttribute("aria-pressed", (answers[asked.id] ?? asked.choices[0].id) === id);
@@ -211,87 +274,69 @@ function addonForm(addon, now, agent, done) {
       return chips;
     },
     pick(asked) {
-      const place = make("div", "stack");
-      finds[asked.id] = () => {
-        const all = found[asked.id] ?? [];
-        const on = new Set(answers[asked.id] ?? []);
-        const groups = Map.groupBy(all, ({ group }) => group ?? "");
-        place.closest(".asked").hidden = !all.length;
-        place.replaceChildren(...[...groups].map(([group, some]) => make("div", "", ...(group ? [make("small", "", group)] : []),
-          make("div", "chips", ...some.map(({ id, name }) => {
-            const chip = button("chip", () => {
-              on.has(id) ? on.delete(id) : on.add(id);
-              answers[asked.id] = [...on];
-              chip.setAttribute("aria-pressed", on.has(id));
-            }, name);
-            chip.setAttribute("aria-pressed", on.has(id));
-            return chip;
-          })))));
-      };
-      return place;
+      const made = pickField({ picked: answers[asked.id] ?? [], options: () => found[asked.id] ?? [], changed(ids) {
+        answers[asked.id] = ids;
+        drawLinked();
+      } });
+      redraw.push(made.draw);
+      return made.place;
     },
   };
   const draw = (asked) => {
-    const { name, about, kind, steps, link } = asked;
+    const { id, name, about, kind, steps, link } = asked;
     const title = name[0].toUpperCase() + name.slice(1);
     const made = make("div", "asked field", make("span", "", refer(title)),
       ...(steps.length ? [make("ol", "steps-to", ...steps.map((step) => make("li", "", refer(step))))] : []),
       ...(link ? [button("quiet-button", () => openLink(link.url), icon("cloud"), link.name)] : []));
+    made.dataset.setting = id;
+    if (asked.needs) linked.set(made, asked);
     const input = inputs[kind](asked);
     if (input.matches("input")) input.setAttribute("aria-label", title);
     made.append(input, ...(about ? [make("small", "", refer(about))] : []));
-    made.hidden = kind === "pick";
     return made;
   };
 
-  // What wakes them, and who can.
-  const wakes = Object.fromEntries(addon.events.map(({ on, wakes }) =>
-    [on, isOn ? now.wake.some((rule) => rule.on === on) : wakes || now.wake.some((rule) => rule.on === on)]));
-  const events = addon.events.map(({ on, about }) => toggle(refer(about ?? on), "", wakes[on], (wanted) => {
-    wakes[on] = wanted;
-    drawWho();
+  // What wakes them. If something couldn't happen until now, it starts as the add-on suggests.
+  const wakes = Object.fromEntries(addon.events.map((event) => {
+    const wakesNow = now.wake.some((rule) => rule.on === event.on);
+    return [event.on, wakesNow || (event.wakes && (!isOn || isOff(event, addon.settings, saved)))];
   }));
-  const who = make("div", "field");
-  const theirs = now.wake.filter((rule) => rule.on in wakes);
-  let only = null;
-  const drawWho = () => {
-    who.hidden = !you || !Object.values(wakes).some(Boolean);
-    if (!you) return;
-    only ??= theirs.length > 0 && theirs.every((rule) => rule.from?.length === 1 && rule.from[0] === you.id);
-    who.replaceChildren(make("span", "", refer("Who can wake them")), make("div", "chips",
-      ...[[false, "Anyone who can message them"], [true, `Only you (${you.name})`]].map(([value, name]) => {
-        const chip = button("chip", () => {
-          only = value;
-          drawWho();
-          who.querySelector('[aria-pressed="true"]').focus();
-        }, value ? name : refer(name));
-        chip.setAttribute("aria-pressed", only === value);
-        return chip;
-      })));
+  const events = make("div", "stack");
+  const linked = new Map();
+  /** What depends on other answers. */
+  const drawLinked = () => {
+    for (const [made, asked] of linked) made.hidden = isOff(asked, addon.settings, answers);
+    events.replaceChildren(...addon.events.filter((event) => !isOff(event, addon.settings, answers)).map(({ on, about }) =>
+      toggle(refer(about ?? on), "", wakes[on], (wanted) => (wakes[on] = wanted))));
   };
-  drawWho();
+  const waking = addon.events.length ? [make("h3", "", refer("What wakes them")), events] : [];
 
+  const more = make("details", "fold", make("summary", "", icon("settings"), "More"));
   const finish = () => {
-    const first = lacking();
-    if (first) return problem(`It needs the ${first.name}.`);
+    const needs = lacking();
+    if (needs) return problem(`It needs the ${needs.name}.`);
+    const why = checked.map((lacks) => lacks()).find(Boolean);
+    if (why) return problem(why);
+    allowed?.tidy();
     now.addon_settings[addon.id] = answers;
-    for (const [on, wanted] of Object.entries(wakes)) {
-      const rule = now.wake.find((one) => one.on === on);
-      if (!wanted) now.wake = now.wake.filter((one) => one.on !== on);
-      else if (!rule) now.wake = [...now.wake, { on, from: only ? [you.id] : [], message: null, settle: null, at_most_every: null, quiet: null }];
-      // Unless they chose people themselves.
-      else if (only !== null && (!rule.from?.length || (rule.from.length === 1 && rule.from[0] === you.id)))
-        now.wake = now.wake.map((one) => (one === rule ? { ...one, from: only ? [you.id] : [] } : one));
+    for (const event of addon.events) {
+      if (isOff(event, addon.settings, answers)) continue;
+      const { on, settle } = event;
+      const rules = now.wake.filter((one) => one.on === on);
+      if (!wakes[on]) now.wake = now.wake.filter((one) => one.on !== on);
+      else if (!rules.length) now.wake = [...now.wake, { on, from: [], message: null, settle: settle ?? null, at_most_every: null, quiet: null }];
     }
     done();
   };
-  const isLater = ({ kind }) => ["choice", "pick"].includes(kind);
-  // After they're in the page, which a pick looks for.
-  queueMicrotask(() => check());
-  return [
-    make("small", "", say(addon.about)),
-    ...addon.settings.filter((asked) => !isLater(asked)).map(draw), news,
-    ...addon.settings.filter(isLater).map(draw),
-    ...(events.length ? [make("h3", "", refer("What wakes them")), ...events, who] : []),
-    wrong, button("main", finish, isOn ? "Save" : "Turn on"), ...runs(addon)];
+  const alone = addon.settings.filter((asked) => !asked.in);
+  first.append(...alone.filter(isNeeded).map(draw));
+  const folded = alone.filter((asked) => asked.more && !isNeeded(asked));
+  if (folded.length) more.append(make("div", "stack", ...waking, ...folded.map(draw)));
+  rest.append(...alone.filter((asked) => !asked.more && !isNeeded(asked)).map(draw),
+    ...(folded.length ? [more] : waking), button("main", finish, isOn ? "Save" : "Turn on"));
+  drawLinked();
+  // Whatever was wrong is being dealt with.
+  for (const kind of ["click", "input"]) rest.addEventListener(kind, () => problem(""), true);
+  check();
+  return [make("small", "", say(addon.about)), news, first, rest, wrong, ...runs(addon)];
 }

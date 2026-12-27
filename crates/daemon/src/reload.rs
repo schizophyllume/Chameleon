@@ -8,8 +8,10 @@ use crate::agent::Agent;
 use crate::tools;
 use crate::wire::Update;
 use chameleon_core::answers::Answers;
+use chameleon_core::config::Words;
 use chameleon_core::instructions;
 use chameleon_core::profile::Profile;
+use chameleon_core::userkeys::UserKey;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io;
@@ -25,6 +27,9 @@ pub struct Known {
     skills: BTreeMap<String, String>,
     addons: BTreeMap<String, Addon>,
     off: Vec<String>,
+    /// Whether they can use the user's projects.
+    projects: bool,
+    keys: Vec<UserKey>,
     /// What they're told about being woken.
     wakes: String,
 }
@@ -38,7 +43,7 @@ struct Addon {
 }
 
 impl Known {
-    pub fn now(profile: &Profile) -> io::Result<Known> {
+    pub fn now(profile: &Profile, words: &Words) -> io::Result<Known> {
         let skills = profile.skills()?.into_iter().map(|skill| (skill.id, skill.about));
         let addons = profile.addons()?.into_iter().map(|addon| {
             let tools = addon.about.tools.clone();
@@ -53,9 +58,33 @@ impl Known {
             skills: skills.collect(),
             addons: addons.collect(),
             off: profile.settings.tools_off.clone(),
-            wakes: instructions::wakes(profile)?,
+            projects: profile.settings.access.projects,
+            keys: profile.keys()?,
+            wakes: instructions::wakes(profile, words)?,
         })
     }
+}
+
+/// Starts the add-ons' tools again. Returns what's there now, for the user.
+pub async fn start_again(agent: &Agent) -> io::Result<String> {
+    agent.servers.lock().await.clear();
+    let profile = agent.profile()?;
+    let tools = tools::list(agent, profile.clone()).await;
+    let count = |count: usize, one: &str| match count {
+        1 => format!("1 {one}"),
+        _ => format!("{count} {one}s"),
+    };
+    let mut there = vec![];
+    for addon in profile.addons()?.iter().filter(|addon| addon.about.tools.is_some()) {
+        let prefix = tools::prefix(addon);
+        let its = |tool: &&Value| tool["name"].as_str().is_some_and(|n| n.starts_with(&prefix));
+        let its = tools.iter().filter(its).count();
+        there.push(format!("{} ({})", addon.about.name, count(its, "tool")));
+    }
+    let own = tools.iter().filter(|tool| !tool["name"].as_str().unwrap_or("").contains("__"));
+    there.push(count(own.count(), "built-in tool"));
+    there.push(count(profile.skills()?.len(), "skill"));
+    Ok(there.join(", "))
 }
 
 /// Gets the engine what's new since `known`. Returns what to tell the agent about it.
@@ -71,7 +100,7 @@ pub async fn reload(
     agent.servers.lock().await.retain(|id, _| known.addons.get(id) == now.addons.get(id));
     let after = tools::list(agent, profile.clone()).await;
     let named = |tools: &[Value], name: &Value| tools.iter().any(|tool| tool["name"] == *name);
-    let new: Vec<_> = after.iter().filter(|tool| !named(&before, &tool["name"])).collect();
+    let new: Vec<_> = after.iter().filter(|tool| !before.contains(tool)).collect();
     let gone = before.iter().filter(|tool| !named(&after, &tool["name"]));
     let names = |tools: &mut dyn Iterator<Item = &Value>| {
         tools.filter_map(|tool| tool["name"].as_str()).collect::<Vec<_>>().join(", ")
@@ -80,10 +109,13 @@ pub async fn reload(
 
     let mut told = vec![];
     if !new.is_empty() && asks_again {
-        told.push(format!("New tools: {}", names(&mut new.iter().copied())));
+        told.push(format!("New or changed tools: {}", names(&mut new.iter().copied())));
     } else if !new.is_empty() {
         let new: Vec<_> = new.iter().map(|tool| format!("- {tool}")).collect();
-        told.push(format!("New tools, which you use through `{BRIDGE}`:\n{}", new.join("\n")));
+        told.push(format!(
+            "New or changed tools, which you use through `{BRIDGE}`:\n{}",
+            new.join("\n")
+        ));
     }
     if !gone.is_empty() {
         told.push(format!("Tools you don't have any more: {gone}"));
@@ -98,6 +130,15 @@ pub async fn reload(
     let gone: Vec<_> = gone.map(String::as_str).collect();
     if !gone.is_empty() {
         told.push(format!("Skills you don't have any more: {}", gone.join(", ")));
+    }
+    let new: Vec<_> = now.keys.iter().filter(|key| !known.keys.contains(key)).collect();
+    if !new.is_empty() {
+        told.push(format!("New keys you can use:\n{}", tools::say_keys(profile, &new)));
+    }
+    let gone = known.keys.iter().filter(|key| now.keys.iter().all(|one| one.name != key.name));
+    let gone: Vec<_> = gone.map(|key| key.name.as_str()).collect();
+    if !gone.is_empty() {
+        told.push(format!("Keys you can't use any more: {}", gone.join(", ")));
     }
     if now.wakes != known.wakes && !now.wakes.is_empty() {
         told.push(now.wakes.clone());

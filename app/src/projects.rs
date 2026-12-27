@@ -81,6 +81,13 @@ pub async fn start_session(
     app.home.start_session(project, how, said).map_err(words)
 }
 
+/// How new sessions there start, whoever starts them.
+#[tauri::command]
+pub async fn change_project(app: State<'_, App>, project: &str, how: How) -> Result<()> {
+    let project = app.home.project(project).map_err(words)?;
+    app.home.save_project(&Project { how, ..project }).map_err(words)
+}
+
 /// Counts from the next message.
 #[tauri::command]
 pub async fn change_session(

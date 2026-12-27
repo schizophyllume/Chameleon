@@ -4,7 +4,7 @@ use crate::{App, Result, words};
 use chameleon_core::addons::{Added, Addon, Happening, official};
 use chameleon_core::answers::{Answer, Answers, Asked, Kind};
 use chameleon_core::skills::Skill;
-use chameleon_daemon::addons::{self, Whose};
+use chameleon_daemon::addons::{self, Reason, Whose};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -106,19 +106,13 @@ pub async fn check_addon(
     told: Channel<Value>,
 ) -> Result<()> {
     let addon = app.home.addon(addon).map_err(words)?;
-    let profile = agent.map(|agent| app.home.open(&agent)).transpose().map_err(words)?;
-    let old = profile.as_ref().map(|profile| profile.answers(&addon.id)).unwrap_or_default();
-    let whose = match &profile {
-        Some(profile) => Whose::new(&app.home, profile, &addon),
-        None => Whose::nobody(&app.home),
-    };
-    let whose = whose.with(app.forms.answers(&form, &addon, &old, answers));
+    let whose = whose(&app, &form, agent, &addon, answers)?;
     let (tell, mut said) = mpsc::unbounded_channel::<Value>();
     let running = addon.clone();
-    let work =
-        tokio::spawn(
-            async move { addons::set_up(&whose, &running, sign_in.as_deref(), tell).await },
-        );
+    let work = tokio::spawn(async move {
+        let reason = sign_in.as_deref().map_or(Reason::Check, Reason::SignIn);
+        addons::set_up(&whose, &running, reason, tell).await
+    });
     {
         let mut checking = app.forms.checking.lock().unwrap();
         if checking.as_ref().is_some_and(|(latest, _)| *latest > number) {
@@ -142,6 +136,40 @@ pub async fn check_addon(
     work.await.map_err(words)?.map_err(words)
 }
 
+/// Has an add-on's setup look for people by name. Returns everything it says.
+#[tauri::command]
+pub async fn search_addon(
+    app: State<'_, App>,
+    form: String,
+    agent: Option<String>,
+    addon: &str,
+    answers: Answers,
+    name: String,
+) -> Result<Vec<Value>> {
+    let addon = app.home.addon(addon).map_err(words)?;
+    let whose = whose(&app, &form, agent, &addon, answers)?;
+    let (tell, mut said) = mpsc::unbounded_channel();
+    addons::set_up(&whose, &addon, Reason::Search(&name), tell).await.map_err(words)?;
+    Ok(std::iter::from_fn(|| said.try_recv().ok()).collect())
+}
+
+/// Who setup runs for, with what's in the form.
+fn whose(
+    app: &App,
+    form: &str,
+    agent: Option<String>,
+    addon: &Addon,
+    answers: Answers,
+) -> Result<Whose> {
+    let profile = agent.map(|agent| app.home.open(&agent)).transpose().map_err(words)?;
+    let old = profile.as_ref().map(|profile| profile.answers(&addon.id)).unwrap_or_default();
+    let whose = match &profile {
+        Some(profile) => Whose::new(&app.home, profile, addon),
+        None => Whose::nobody(&app.home),
+    };
+    Ok(whose.with(app.forms.answers(form, addon, &old, answers)))
+}
+
 /// Saves what's in the form.
 #[tauri::command]
 pub async fn answer_addon(
@@ -162,6 +190,13 @@ pub async fn answer_addon(
 }
 
 /// Opens a page in the user's browser.
+/// Shows an agent's own folder in the file manager.
+#[tauri::command]
+pub async fn open_folder(app: State<'_, App>, agent: String) -> Result<()> {
+    let own = app.home.open(&agent).map_err(words)?.own_folder();
+    open::that_detached(own).map_err(words)
+}
+
 #[tauri::command]
 pub async fn open_link(url: String) -> Result<()> {
     let test = cfg!(debug_assertions) && url.starts_with("http://127.0.0.1:");

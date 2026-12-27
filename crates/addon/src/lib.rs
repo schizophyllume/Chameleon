@@ -49,12 +49,12 @@ fn answer(
 }
 
 pub fn tool(name: &str, about: &str, required: &[&str], properties: Value) -> Value {
-    json!({"name": name, "description": about, "inputSchema":
+    json!({"name": name, "description": yours(about), "inputSchema":
         {"type": "object", "properties": properties, "required": required}})
 }
 
 pub fn text(about: &str) -> Value {
-    json!({"type": "string", "description": about})
+    json!({"type": "string", "description": yours(about)})
 }
 
 /// An argument, unless it's missing or empty.
@@ -77,6 +77,17 @@ pub fn say(value: &Value) -> io::Result<()> {
 pub fn setting(id: &str) -> Option<String> {
     let value = std::env::var(format!("SETTING_{}", id.to_uppercase())).ok()?;
     Some(value).filter(|value| !value.trim().is_empty())
+}
+
+/// What the user wants to be called when it isn't by name. Usually "user".
+pub fn user() -> String {
+    let word = std::env::var("CHAMELEON_USER_WORD").ok();
+    word.filter(|word| !word.is_empty()).unwrap_or_else(|| "user".into())
+}
+
+/// Puts that into something about "the user".
+fn yours(about: &str) -> String {
+    about.replace("the user", &format!("the {}", user()))
 }
 
 /// Where this agent's data goes.

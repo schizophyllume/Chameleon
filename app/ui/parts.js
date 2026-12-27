@@ -75,6 +75,7 @@ export function pickOrType({ label, value, picks, later, changed }) {
         later = !later;
         set(true);
       })]));
+    chips.hidden = !chips.childElementCount;
   };
   own.addEventListener("input", () => set(false));
   draw();
@@ -269,6 +270,21 @@ export function accessFields(access, changed, problem, { kind, privateRecord }) 
     }
   }, icon("folderPlus"), "Add a folder");
   const shell = toggle("Run commands", "", now.shell, (on) => set({ shell: on }));
+  const projects = make("div");
+  let hasProjects = false;
+  const drawProjects = () => {
+    const about = !hasProjects ? "Needs the Projects tab. It's in the settings menu."
+      : `Start and steer Claude Code and Codex sessions there. Those go by each project's own permissions${now.reach === "container" ? " and run outside the container" : ""}.`;
+    const made = toggle("Use your projects", about, now.projects, (on) => set({ projects: on }));
+    made.querySelector("input").disabled = !hasProjects && !now.projects;
+    const focused = projects.contains(document.activeElement);
+    projects.replaceChildren(made);
+    if (focused) made.querySelector("input").focus();
+  };
+  invoke("overview").then((all) => {
+    hasProjects = Boolean(all.projects);
+    drawProjects();
+  }, problem);
   const chips = make("div", "chips");
   chips.setAttribute("role", "group");
   chips.setAttribute("aria-label", "Ask me first");
@@ -294,6 +310,7 @@ export function accessFields(access, changed, problem, { kind, privateRecord }) 
       return chip;
     }));
     chips.children[focused]?.focus();
+    drawProjects();
     aboutAsking.textContent = ASKS[now.ask]?.[1] ?? "";
     askFirst.hidden = !now.folders.length && !now.shell && now.reach !== "everything";
   };
@@ -304,16 +321,17 @@ export function accessFields(access, changed, problem, { kind, privateRecord }) 
   drawReach();
   invoke("container_program").then(drawReach, problem);
   draw();
-  return make("div", "stack", reach, own, list, add, shell, record, askFirst);
+  const always = make("small", "", refer("They always have a folder of their own, for what they make."));
+  return make("div", "stack", reach, own, make("div", "stack", list, add, always), shell, record, projects, askFirst);
 }
 
 /** What an agent can touch, in a few words, and whether they ask first. */
-export function sayAccess({ reach, folders, shell, ask }) {
+export function sayAccess({ reach, folders, shell, projects, ask }) {
   const count = folders.length && (folders.length === 1 ? "1 folder" : `${folders.length} folders`);
   const commands = shell && { container: "commands in a container", everything: "commands", trust: "commands, on trust" }[reach];
-  const parts = [reach === "everything" ? "Everything" : count, commands].filter(Boolean);
-  if (!parts.length) return [refer("Only their own things"), ""];
-  const said = parts.join(" and ");
+  const parts = [reach === "everything" ? "Everything" : count, commands, projects && "your projects"].filter(Boolean);
+  if (!parts.length) return [refer("Only their own folder"), ""];
+  const said = parts.length > 2 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(" and ");
   return [said[0].toUpperCase() + said.slice(1), { never: "Doesn't ask first", risky: "Asks about risky ones", always: "Asks you first" }[ask]];
 }
 
@@ -326,6 +344,31 @@ export function face(name, picture) {
   for (const letter of name) turn = (turn * 31 + letter.codePointAt(0)) % 360;
   made.style.setProperty("--turn", turn);
   return made;
+}
+
+const PICTURES = [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }];
+
+/** Buttons to choose a picture or take it away. `changed` gets the file, or null. */
+export function pictureFields(has, changed, problem) {
+  const place = make("div", "pictures");
+  const set = async (file) => {
+    try {
+      await changed(file);
+      has = Boolean(file);
+      draw();
+    } catch (error) {
+      problem(error);
+    }
+  };
+  const choose = async () => {
+    const file = await window.__TAURI__.dialog.open({ filters: PICTURES }).catch(problem);
+    if (file) await set(file);
+  };
+  const draw = () => place.replaceChildren(
+    button("quiet-button", choose, icon("image"), has ? "Choose another picture" : "Choose a picture"),
+    ...(has ? [button("link", () => set(null), "Take it away")] : []));
+  draw();
+  return place;
 }
 
 /** The chameleon, in whatever colour the theme is. */

@@ -58,7 +58,7 @@ Chameleon is Rust. It runs one engine process per agent. There are two kinds of 
 
 **What Codex adds.** By default it tells agents they're Codex, a coding agent, in about 22,000 letters, and lets them start sub-agents. Chameleon puts the agent's own instructions in place of that and turns sub-agents off. What's left is a short note about the computer. Seen in what version 0.162.1 sends, 21 Dec 2026.
 
-**What they're told** is a page at the end of the wizard and a row in the side panel. It lists every part in the order the agent reads it, and says whose words it is. The user can edit Chameleon's parts; `{date}` and `{time}` get filled in. Each of Chameleon's tools can be turned off there. A tool that's off is refused right away, even in a chat that's going, and later chats don't mention it. What the engine adds is shown too, copied from its real requests into [added.rs](crates/core/src/added.rs), so check that file when an engine updates. Antigravity's part can't be seen.
+**What they're told** is a page at the end of the wizard and in an agent's settings. It lists every part in the order the agent reads it, and says whose words it is. The user can edit Chameleon's parts; `{date}` and `{time}` get filled in. Each of Chameleon's tools can be turned off there. A tool that's off is refused right away, even in a chat that's going, and later chats don't mention it. What the engine adds is shown too, copied from its real requests into [added.rs](crates/core/src/added.rs), so check that file when an engine updates. Antigravity's part can't be seen.
 
 **Leaving the email out, by hand.** The email comes from the account details Claude Code saves at sign-in. A test with a made-up token had no email when Claude Code used its own empty folder (`CLAUDE_CONFIG_DIR`) and a token from `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`). Not yet tried with a real one. Users can set both themselves before `chameleon start`; the login service doesn't pass them on. Chameleon must not ask for, store or pass around that token itself, because Anthropic doesn't let other apps hold plan logins.
 
@@ -123,7 +123,7 @@ Both are supported from the first release. Automatic builds that test both are *
 ## Profiles
 ```
 ~/chameleon/
-  config.toml        the user's name, pronouns and own word for "agent", and whether projects are on
+  config.toml        the user's name, pronouns and own words for "agent" and "user", and whether projects are on
   theme.toml         how the window looks
   programs.toml      programs to turn on and off
   addons/  skills/   shared by every agent, once turned on for them
@@ -137,6 +137,7 @@ Both are supported from the first release. Automatic builds that test both are *
     SOUL.md          who they are
     prompt/          the user's words in place of Chameleon's, a file per part
     memory/          MEMORY.md (always loaded) + archive/ (searched when needed)
+    workspace/       their own folder, where their paths and commands start
     keepsakes/       optional
     transcripts/     on unless turned off
     usage.json       lifetime tokens
@@ -145,7 +146,7 @@ Both are supported from the first release. Automatic builds that test both are *
     skills/          only theirs
     missed/          what didn't wake them, a file per day
 ```
-Secrets live in the system keyring, never in a profile. pi keeps its own login file, which must also stay outside profiles.
+Secrets live in the system keyring, never in a profile. The user's own keys for agents can go in [the vault](docs/keys.md) instead: a service under another account that sends requests with a key, and never gives one back. It has to be another account, because anything that runs as the user can ask their keyring. pi keeps its own login file, which must also stay outside profiles.
 
 ### Memory
 The agent decides what goes in, with their own tools. It's plain files, so the user can edit it too. The agent is told what changed with the next message, including when a helper or another program did it.
@@ -181,7 +182,7 @@ Chameleon installs what an agent needs, after saying what it is and where it's f
 ## Containers
 - One per agent, with Podman or Docker, running only while a command does. What an agent installs in it stays.
 - It has the folders the user added, the agent's own home, and the internet. Files Chameleon was given are read-only.
-- All tools come from Chameleon, so the container and "ask first" work the same with every engine. Antigravity is the exception: its own tools can't be turned off.
+- All tools come from Chameleon, so the container and "ask first" work the same with every engine. There are two exceptions: Antigravity's own tools can't be turned off, and the web tools are the engine's.
 - **Ask first** can be never, risky ones or always. It's a second opinion, not a wall. Risky ones are found in one of two ways:
   - **Claude Code's auto mode**, when the model supports it. It only refuses, so its hooks call a hidden tool ([check.rs](crates/daemon/src/check.rs)) that asks the user, and a yes lets that one call through. Its tokens aren't in the lifetime total, because Claude Code doesn't report them.
   - **[judge.rs](crates/daemon/src/judge.rs)** for everything else: a separate model with no tools for each action. Only a plain "SAFE" goes through; a failure, a long action or any other answer asks the user.
@@ -196,28 +197,37 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 - They can ask for settings. Answers are in `profile.toml`, and secrets in the keyring, with a new entry each time one is saved. The profile only names the entry, so it's safe to share, and two agents never use each other's.
 - An add-on's `setup` checks the answers while the user is still filling them in, and finds what there is to pick from, so nobody has to look up a channel's ID.
 - New tools and skills arrive with the next message, in the same chat ([reload.rs](crates/daemon/src/reload.rs)). Claude Code and pi ask for the tools again when they change. Codex and Antigravity only ask when a chat starts, so they have a tool that passes a call on to anything newer.
+- The web is off until the user turns it on under Tools. It's Claude Code's or Codex's own, so it runs outside any container and Chameleon can't ask first. With "only risky ones", Claude Code's own check still looks at it. The engine starts again for a change, in the same chat.
+- Reload starts an agent's add-ons again, for what Chameleon can't notice by itself, such as a change deep inside one.
+- The background part and the window notice when their own program was replaced, and the window offers to restart both.
 - *Planned:* panels, themes, and a community list under Browse.
 - Official ones are built into `chameleon` and run as `chameleon addon run ID`, so there's nothing else to install. A folder with the same ID in `addons/` takes the place of one.
 
-**Discord** keeps one connection open and picks up where it left off if it drops. It shows "typing..." while a reply is on its way, except while a question waits for the user. What's said while Chameleon is off isn't fetched later, but they can read back. Files they send are checked against the folders they can use, because the add-on runs outside the container.
+**Discord** keeps one connection open and picks up where it left off if it drops. It shows "typing..." while a reply is on its way, except while a question waits for the user. That question goes to the user as a DM with buttons, if their ID is filled in. It's an embed from "Chameleon", because the account is the agent's and these aren't their words. Discord says who pressed, so nobody else can answer, and the agent can't edit the question. In the channel it only says that they're waiting, and after a failed reply only that it failed, once an hour at most. What they say before using a tool is sent at once, because the tool can take half an hour. They can edit and delete messages, but only their own: the add-on checks, since Discord would let a moderator bot delete anyone's. Where they only hear mentions, one brings what was said there since the last, up to 20 messages, from people who can talk to them. What's said while Chameleon is off isn't fetched later, but they can read back. Files they send are checked against the folders they can use, because the add-on runs outside the container. After 20 bot messages in a row in one channel, it stops passing bots on there until a person speaks or an hour goes by, so two bots can't answer each other for ever.
 
 **X** looks for mentions every two minutes, because being told about them needs a public server. X only charges for what's new. Its logins can be swapped once, so everything that uses one takes turns. An answer goes through the `post` tool, not as a reply: it's public, short and costs money, so it should be on purpose.
 
 **Network** has general tools (find, web request, raw message, wake a computer) and a skill for each brand's details. Every address is checked in the program itself: private ones only, not this computer, no redirects and no proxy. It doesn't check certificates, because devices sign their own.
 
-**Helpers** are ordinary agents with one job and their own instructions in [helpers/](helpers): build a memory, make an add-on, or import from another app. Pointed at another open-source project, they check its licence first. They always ask before each change and before turning something on.
+**Helpers** are ordinary agents with one job and their own instructions in [helpers/](helpers): build a memory, make an add-on, or import from another app. Pointed at another open-source project, they check its licence first. They always ask before each change and before turning something on. An import helper can also make add-ons, but can only change notes and add-ons, and add what's said yes to. It has no shell, asks for any folder it wasn't given, and can't open files that usually hold keys. An add-on it writes runs as the user once they say yes, so that yes is what protects them.
+
+A helper can get another one for the same agent, with a brief the user sees and says yes to. The other one reports back once, so two can't keep each other going. What helpers are told is brought up to date when Chameleon starts, unless the user changed it.
+
+**Yes to all:** one yes can cover every question of its kind, such as commands, until a new chat. In "only risky ones" it covers the risky ones too. The side panel shows what's covered and takes it back.
 
 ## GUI (Tauri: Rust behind, web UI in front)
 - **Theme:** one file with colours, corner radius, fonts and text size.
-- **Settings menu:** the look, the user's name and pronouns, programs, starting at login, and their own word for "agent", used in the window and the terminal.
+- **Settings menu:** the look, the user's name and pronouns, programs, starting at login, and their own words for "agent" and "user". The first is used in the window and the terminal, and both in what Chameleon tells agents. What anyone else wrote stays as it is.
 - **Pronouns:** "they" for every agent, unless the user picks others. Sentences in the window are written with "they", and `refer` in [say.js](app/ui/say.js) changes them.
 - **Panels** *(planned)*: config files. A button can run a command, send a prompt or open a skill.
 - **Programs:** switches beside the agents for programs the user adds, such as a game client an agent plays through. Each is a systemd service or a command. The state shown is always looked up, never assumed from the last click. They belong to the user, so they keep running when Chameleon stops. Agents can't switch them yet.
 - **Projects:** a tab for coding sessions that aren't agents. They get none of Chameleon's instructions, tools or memory, because the engines already have their own. Chameleon passes on the engine's questions and the user's answers. A quiet session stops after 30 minutes and picks up where it was at the next message. *Planned:* **Keep**, which lets a session choose a name and become an agent.
+- **Agents that steer sessions:** off until the user turns it on under what the agent can touch. They start sessions, answer them, read them and stop them, with no limit on how many or for how long. They hear back when each one finishes, and their reply goes where they were asked for it. A session goes by its project's own permissions, never the agent's, and runs outside any container. Its questions go to the user, through the same add-on if it was asked for there. A yes to all covers that session, never the agent. Sessions go on when the agent is stopped. If Chameleon stops, the agent is told what was cut off. An agent can't add a project or change what one may do, unless their files or commands reach Chameleon's own folder.
 - **Asleep:** the user can put an agent to sleep instead of deleting them. They finish what they're saying, then nothing runs: no heartbeats, events, add-ons or background review. Everything stays on disk until the user wakes them.
-- **Monitors:** status, model, context size, cache hits, lifetime tokens, last error, next heartbeat. Shown where the engine reports them. Any setting shown there can be changed there.
+- **Monitors:** status, model, context size, cache hits, lifetime tokens, last error, next heartbeat. Shown where the engine reports them. Any setting shown there can be changed there. The context size is the engine's own count, and Antigravity doesn't give one.
+- **Usage limits:** how much of the user's Claude and Codex plans is used, under the list, if they turn it on. The engines are asked every five minutes, in a way that costs nothing and leaves their logins alone.
 - **Cache time:** 1 hour by default, or 5 minutes. Works with Claude Code and API providers that support it. Codex, Antigravity and local servers decide for themselves, and the monitor says so.
-- **Past chats:** every chat with a record can be read again. They can't be carried on with, because the engines aren't asked to save them.
+- **Past chats:** every chat with a record can be read again and carried on with, and a restart carries on with the last one. The engine keeps its own copy for that (Claude Code deletes one that's been left for 30 days), and deleting the agent deletes those too. Without the full record, or with Antigravity, a chat ends when the engine does.
 - Agents keep running when the window is closed.
 
 ## Repo
@@ -225,6 +235,7 @@ A folder with an `addon.toml`; [docs/addons.md](docs/addons.md) has the format. 
 crates/
   addon/      what the add-ons that come with Chameleon share
   core/       profiles, config, secrets, memory, keepsakes
+  vault/      keys that agents can use but not read
   cli/        the `chameleon` command: setup and chat in the terminal
   engine/     shared engine interface, with one translator per engine
   daemon/     keeps agents running, heartbeats, events, add-ons, containers, installing
@@ -247,7 +258,7 @@ helpers/      what helpers, background review and the check for risky commands a
 1. **Engine test:** done on Linux with Claude Code, Codex and pi. Still to try: Antigravity, API keys and Windows.
 2. **Profiles + setup**, including memory, transcripts and keepsakes: done.
 3. **Daemon + access:** done on Linux with Claude Code and Codex. Agents keep running, have heartbeats, and work in a container if the user wants. Still to try on real systems: OpenRC, dinit, runit, desktop autostart and Windows.
-4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, a side panel where an agent's settings can be changed, switches for programs, and projects. Still to do: custom panels and buttons, links in messages, and trying it on Windows.
+4. **GUI:** works on Linux: the wizard, chat, the settings menu, themes, a side panel that shows what the user picks, each agent's settings on right-click or Manage, switches for programs, and projects. Still to do: custom panels and buttons, links in messages, and trying it on Windows.
 5. **Add-ons + helpers**, including events that wake an agent: works on Linux with Claude Code.
 6. **Discord and X:** done, and tried against pretend servers. Still to try with real accounts.
 7. **Public release**

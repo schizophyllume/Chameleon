@@ -1,16 +1,18 @@
 //! The daemon: finds agents, starts them, and lets clients in.
 
-use crate::agent::{Agent, Command};
+use crate::agent::{Agent, Command, Turn, Why};
 use crate::programs::Programs;
 use crate::socket::{Connection, Listener};
 use crate::wire::{Do, Open, State, Status, Update};
-use crate::work::Worker;
+use crate::work::Workers;
 use crate::{container, models, tools};
-use chameleon_core::config::Config;
+use chameleon_core::chats::Chats;
 use chameleon_core::profile::{Home, Profile};
+use chameleon_engine::forget;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{fs, io};
 use tokio::sync::{Notify, broadcast, broadcast::error::RecvError};
 
@@ -19,11 +21,13 @@ const LOOK_FOR_AGENTS: Duration = Duration::from_secs(5);
 struct Daemon {
     home: Home,
     program: std::path::PathBuf,
+    /// When that was written, to notice an update.
+    built: Option<SystemTime>,
     agents: Mutex<BTreeMap<String, Arc<Agent>>>,
     /// Being deleted, so they don't start again.
     leaving: Mutex<BTreeSet<String>>,
-    /// Sessions in projects, by project and session.
-    work: Mutex<BTreeMap<(String, String), Arc<Worker>>>,
+    /// Sessions in projects.
+    work: Arc<Workers>,
     programs: Programs,
     stop: Notify,
 }
@@ -34,14 +38,23 @@ pub async fn run(home: Home) -> io::Result<()> {
     let lock = fs::File::create(home.run().join("daemon.lock"))?;
     lock.try_lock().map_err(|_| io::Error::other("Chameleon is already running"))?;
     let mut listener = Listener::bind(&home)?;
+    // Found now, because an update can replace it while this is running.
+    let program = match cfg!(test) {
+        // That would be the tests.
+        true => "chameleon".into(),
+        false => std::env::current_exe()?,
+    };
+    if let Err(error) = home.refresh_helpers() {
+        eprintln!("warning: couldn't tell the helpers what's new: {error}");
+    }
     let daemon = Arc::new(Daemon {
-        // Found now, because an update can replace it while this is running.
-        program: std::env::current_exe()?,
+        built: written(&program),
+        program,
         programs: Programs::new(home.clone()),
+        work: Workers::new(home.clone()),
         home,
         agents: Mutex::default(),
         leaving: Mutex::default(),
-        work: Mutex::default(),
         stop: Notify::new(),
     });
     eprintln!("Chameleon is running, with its agents in {}", daemon.home.path().display());
@@ -81,18 +94,21 @@ pub async fn run(home: Home) -> io::Result<()> {
         agent.stop();
         agent.send(Command::Shutdown);
     }
-    let work = std::mem::take(&mut *daemon.work.lock().unwrap());
-    work.values().for_each(|worker| worker.shut_down());
+    let work = daemon.work.rest();
     let all = async {
         for agent in agents.values() {
             agent.finished().await;
         }
-        for worker in work.values() {
+        for worker in &work {
             worker.finished().await;
         }
     };
     let _ = tokio::time::timeout(Duration::from_secs(8), all).await;
     Ok(())
+}
+
+fn written(program: &Path) -> Option<SystemTime> {
+    program.metadata().and_then(|file| file.modified()).ok()
 }
 
 /// Waits for Ctrl+C, or for the system to ask.
@@ -128,9 +144,10 @@ impl Daemon {
             stays
         });
         for id in found.into_iter().filter(|id| !self.is_asleep(id)) {
-            agents
-                .entry(id.clone())
-                .or_insert_with(|| Agent::start(self.home.clone(), id, self.program.clone()));
+            agents.entry(id.clone()).or_insert_with(|| {
+                let (home, work) = (self.home.clone(), self.work.clone());
+                Agent::start(home, id, self.program.clone(), work)
+            });
         }
         Ok(())
     }
@@ -180,39 +197,10 @@ impl Daemon {
         if let Err(error) = container::remove(profile).await {
             eprintln!("warning: {}'s container wasn't removed: {error}", profile.id());
         }
+        if let Err(error) = forget_chats(&self.home, profile).await {
+            eprintln!("warning: the engine still has {}'s chats: {error}", profile.id());
+        }
         self.home.delete(profile)
-    }
-
-    fn worker(&self, project: String, session: String) -> io::Result<Arc<Worker>> {
-        if !Config::load(&self.home)?.projects {
-            return Err(io::Error::other("projects are off"));
-        }
-        let mut work = self.work.lock().unwrap();
-        if let Some(worker) = work.get(&(project.clone(), session.clone())) {
-            return Ok(worker.clone());
-        }
-        let worker = Worker::start(self.home.clone(), project.clone(), session.clone())?;
-        work.insert((project, session), worker.clone());
-        Ok(worker)
-    }
-
-    async fn drop_work(&self, project: &str, session: Option<&str>) -> io::Result<()> {
-        let mut going = vec![];
-        self.work.lock().unwrap().retain(|(theirs, id), worker| {
-            let stays = theirs != project || session.is_some_and(|session| session != id);
-            if !stays {
-                worker.shut_down();
-                going.push(worker.clone());
-            }
-            stays
-        });
-        for worker in going {
-            let _ = tokio::time::timeout(Duration::from_secs(8), worker.finished()).await;
-        }
-        match session {
-            Some(session) => self.home.remove_session(project, session),
-            None => self.home.remove_project(project),
-        }
     }
 
     async fn serve(&self, mut connection: Connection) -> io::Result<()> {
@@ -233,7 +221,7 @@ impl Daemon {
                 }
                 Err(error) => connection.send(&Update::Error { text: error.to_string() }).await,
             },
-            Open::Work { project, session } => match self.worker(project, session) {
+            Open::Work { project, session } => match self.work.get(&project, &session) {
                 Ok(worker) => {
                     let ((updates, waiting), hello) = (worker.follow(), worker.hello()?);
                     let take = |request| worker.take(request);
@@ -242,12 +230,11 @@ impl Daemon {
                 Err(error) => connection.send(&Update::Error { text: error.to_string() }).await,
             },
             Open::RestWork => {
-                let work = std::mem::take(&mut *self.work.lock().unwrap());
-                work.values().for_each(|worker| worker.shut_down());
+                self.work.rest();
                 connection.send(&Ok::<(), String>(())).await
             }
             Open::DropWork { project, session } => {
-                let dropped = self.drop_work(&project, session.as_deref()).await;
+                let dropped = self.work.drop_work(&project, session.as_deref()).await;
                 connection.send(&dropped.map_err(|error| error.to_string())).await
             }
             Open::Tools { agent, review } => {
@@ -258,13 +245,20 @@ impl Daemon {
                 let found = models::list(&self.home, engine, key).await;
                 connection.send(&found.map_err(|error| error.to_string())).await
             }
+            Open::Limits { engine } => {
+                let found = models::limits(&self.home, engine).await;
+                connection.send(&found.map_err(|error| error.to_string())).await
+            }
             Open::Status => {
                 self.find_agents()?;
                 let agents: Vec<_> =
                     self.agents.lock().unwrap().values().map(|agent| agent.status()).collect();
                 let version = env!("CARGO_PKG_VERSION").into();
-                let work = self.work.lock().unwrap().values().map(|one| one.status()).collect();
-                connection.send(&Status { version, agents, work }).await
+                let work = self.work.status();
+                // Gone means it's being replaced right now.
+                let now = written(&self.program);
+                let outdated = Some(now.is_some() && now != self.built);
+                connection.send(&Status { version, outdated, agents, work }).await
             }
             Open::Programs => {
                 let found = self.programs.status().await;
@@ -277,6 +271,18 @@ impl Daemon {
             Open::Wake { agent, event } => {
                 let woken = self.agent(&agent).and_then(|agent| agent.happened(event));
                 connection.send(&woken.map_err(|error| error.to_string())).await
+            }
+            Open::Tell { agent, from, text } => {
+                let told = self.agent(&agent).map(|agent| {
+                    let text = format!("From {from}:\n\n{text}");
+                    agent.send(Command::Say(Turn {
+                        id: None,
+                        text,
+                        files: vec![],
+                        why: Why::Helper,
+                    }));
+                });
+                connection.send(&told.map_err(|error| error.to_string())).await
             }
             Open::Delete { agent } => {
                 let deleted = self.delete(&agent).await;
@@ -320,5 +326,16 @@ async fn chat(
                 Err(RecvError::Closed) => return Ok(()),
             },
         }
+    }
+}
+
+/// Deletes what the engines saved of someone's chats. pi's are in the agent's run folder.
+async fn forget_chats(home: &Home, profile: &Profile) -> io::Result<()> {
+    let run = home.run().join(profile.id());
+    let chats = Chats::load(&run)?;
+    forget::claude(&chats.kept_by("claude"))?;
+    match chats.kept_by("codex") {
+        ids if ids.is_empty() => Ok(()),
+        ids => forget::codex(ids, &run).await,
     }
 }

@@ -1,6 +1,7 @@
 //! Notices when someone changes an agent's memory without the agent's tools, by comparing it with
 //! how the tools left it.
 
+use chameleon_core::config::Words;
 use chameleon_core::files;
 use chameleon_core::memory::Memory;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +43,12 @@ impl Edits {
     }
 
     /// What to tell the agent, if anything.
-    pub fn tell(&mut self, memory: &Memory, run: &Path) -> io::Result<Option<String>> {
+    pub fn tell(
+        &mut self,
+        memory: &Memory,
+        run: &Path,
+        words: &Words,
+    ) -> io::Result<Option<String>> {
         self.look(memory, run)?;
         let mut edits = std::mem::take(&mut self.0).join("\n");
         if edits.is_empty() {
@@ -52,10 +58,11 @@ impl Edits {
             edits.truncate((0..=MOST).rev().find(|at| edits.is_char_boundary(*at)).unwrap_or(0));
             edits.push_str("\n(there's more)");
         }
-        Ok(Some(format!(
+        let start = words.tell(
             "[Your memory was edited since you last spoke, by the user or a program, not with your \
-             tools. - is gone, + is new.]\n{edits}"
-        )))
+             tools. - is gone, + is new.]",
+        );
+        Ok(Some(format!("{start}\n{edits}")))
     }
 }
 
@@ -106,25 +113,29 @@ mod tests {
         let memory = Memory::new(mine.clone(), true);
         memory.add(None, "likes rain\nlikes moss").unwrap();
         let mut edits = Edits::default();
-        assert_eq!(edits.tell(&memory, &run).unwrap(), None, "nothing to compare with yet");
+        assert_eq!(
+            edits.tell(&memory, &run, &Words::default()).unwrap(),
+            None,
+            "nothing to compare with yet"
+        );
 
         edits.except(&memory, &run, || memory.add(None, "has a boat")).unwrap();
-        assert_eq!(edits.tell(&memory, &run).unwrap(), None);
+        assert_eq!(edits.tell(&memory, &run, &Words::default()).unwrap(), None);
 
         fs::write(mine.join("MEMORY.md"), "likes moss\nlikes fog\nhas a boat\n").unwrap();
         fs::write(mine.join("archive/boats.md"), "it's blue\n").unwrap();
         // Their own change straight after doesn't hide it.
         edits.except(&memory, &run, || memory.add(None, "has a cat")).unwrap();
-        let told = edits.tell(&memory, &run).unwrap().unwrap();
+        let told = edits.tell(&memory, &run, &Words::default()).unwrap().unwrap();
         assert!(
             told.ends_with("MEMORY.md:\n- likes rain\n+ likes fog\narchive/boats.md:\n+ it's blue"),
             "{told}"
         );
-        assert_eq!(edits.tell(&memory, &run).unwrap(), None, "once is enough");
+        assert_eq!(edits.tell(&memory, &run, &Words::default()).unwrap(), None, "once is enough");
 
         fs::remove_file(mine.join("archive/boats.md")).unwrap();
         // It counts after a restart too.
-        let told = Edits::default().tell(&memory, &run).unwrap().unwrap();
+        let told = Edits::default().tell(&memory, &run, &Words::default()).unwrap().unwrap();
         assert!(told.ends_with("archive/boats.md:\n- it's blue"), "{told}");
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! The user signs in through the program itself. Never read or store that login here.
 
-use crate::{Agent, Event, Launch, Message, Protocol, Step, text};
+use crate::{Agent, Event, Launch, Message, Protocol, Refused, Step, text};
 use serde_json::{Value, json};
 
 const INITIALIZE: u64 = 1;
@@ -129,6 +129,11 @@ impl Acp {
             }
             _ => Step::event(match result["stopReason"].as_str() {
                 Some("end_turn") => Event::Done,
+                Some("refusal") => {
+                    let refused = Refused::default();
+                    let end = Event::Failed(refused.to_string());
+                    return Step { send: vec![], events: vec![Event::Refused(refused), end] };
+                }
                 reason => Event::Failed(format!("stopped early: {}", reason.unwrap_or("unknown"))),
             }),
         }
@@ -143,8 +148,12 @@ mod tests {
         Acp::new(Agent {
             instructions: "Be brief.".into(),
             model: None,
+            effort: None,
             tools: None,
+            web: vec![],
             long_cache: true,
+            keep: false,
+            resume: None,
             cwd: "/tmp".into(),
             scratch: "/tmp".into(),
         })
@@ -164,6 +173,8 @@ mod tests {
         assert_eq!(step.events, [Event::Text("yo".into())]);
         let step = acp.receive(&json!({"id": 3, "result": {"stopReason": "end_turn"}}));
         assert_eq!(step.events, [Event::Done]);
+        let step = acp.receive(&json!({"id": 3, "result": {"stopReason": "refusal"}}));
+        assert_eq!(step.events[0], Event::Refused(Refused::default()));
     }
 
     #[test]

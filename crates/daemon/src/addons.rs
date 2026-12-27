@@ -5,6 +5,7 @@ use crate::agent::{Agent, Command as Tell};
 use crate::shell::{self, Family};
 use chameleon_core::addons::Addon;
 use chameleon_core::answers::Answers;
+use chameleon_core::config::Config;
 use chameleon_core::files::invalid;
 use chameleon_core::profile::{Home, Profile};
 use chameleon_core::wake::Event;
@@ -40,6 +41,13 @@ pub struct Whose {
     data: PathBuf,
     memory: PathBuf,
     answers: Answers,
+    /// What the user is called, for `CHAMELEON_USER_WORD`.
+    user: String,
+}
+
+/// The user's own word for themselves.
+fn user_word(home: &Home) -> String {
+    Config::load(home).unwrap_or_default().words.user
 }
 
 impl Whose {
@@ -50,6 +58,7 @@ impl Whose {
             data: profile.addon_data(addon),
             memory: profile.folder.join("memory"),
             answers: profile.answers(&addon.id),
+            user: user_word(home),
         }
     }
 
@@ -63,7 +72,8 @@ impl Whose {
         let folder = home.run().join("trying");
         let (data, memory) = (folder.join("data"), folder.join("memory"));
         let agent = "trying".into();
-        Whose { home: home.clone(), agent, data, memory, answers: Answers::new() }
+        let user = user_word(home);
+        Whose { home: home.clone(), agent, data, memory, answers: Answers::new(), user }
     }
 
     async fn command(&self, addon: &Addon, text: &str) -> io::Result<Command> {
@@ -89,6 +99,7 @@ impl Whose {
             .env("CHAMELEON_AGENT", &self.agent)
             .env("CHAMELEON_DATA", &self.data)
             .env("CHAMELEON_MEMORY", &self.memory)
+            .env("CHAMELEON_USER_WORD", &self.user)
             .envs(told)
             // Otherwise Python keeps events to itself until it has a lot of them.
             .env("PYTHONUNBUFFERED", "1")
@@ -191,7 +202,10 @@ pub struct Connectors(BTreeMap<String, Connector>);
 struct Connector {
     command: String,
     shows_replying: bool,
+    in_parts: bool,
+    takes_questions: bool,
     answers: Answers,
+    user: String,
     replies: mpsc::UnboundedSender<Value>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -205,10 +219,12 @@ impl Drop for Connector {
 impl Connectors {
     /// Starts and stops them to match what's on.
     pub fn look(&mut self, agent: &Arc<Agent>, profile: &Profile, addons: &[Addon]) {
+        let user = user_word(&agent.home);
         self.0.retain(|id, connector| {
             let wanted = addons.iter().find(|addon| addon.id == *id);
             wanted.is_some_and(|a| a.about.connector.as_ref() == Some(&connector.command))
                 && profile.answers(id) == connector.answers
+                && connector.user == user
         });
         agent.forget_problems(|id| !self.0.contains_key(id));
         for addon in addons {
@@ -227,7 +243,10 @@ impl Connectors {
             let connector = Connector {
                 command: command.clone(),
                 shows_replying: addon.about.shows_replying,
+                in_parts: addon.about.replies_in_parts,
+                takes_questions: addon.about.takes_questions,
                 answers,
+                user: user.clone(),
                 replies,
                 task,
             };
@@ -235,10 +254,44 @@ impl Connectors {
         }
     }
 
+    /// The next look starts them again.
+    pub fn stop(&mut self) {
+        self.0.clear();
+    }
+
     /// False if it isn't running any more.
     pub fn reply(&self, addon: &str, text: &str, to: &Value) -> bool {
-        let connector = self.0.get(addon);
-        connector.is_some_and(|c| c.replies.send(json!({"text": text, "to": to})).is_ok())
+        self.send(addon, json!({"text": text, "to": to}))
+    }
+
+    /// Something Chameleon says itself, not the agent. False if it isn't running any more.
+    pub fn note(&self, addon: &str, text: &str, to: &Value) -> bool {
+        self.send(addon, json!({"text": text, "note": true, "to": to}))
+    }
+
+    /// Passes on a question for the user. `note` is for whoever else is there. False if the
+    /// add-on can't take it, and then they only get the note.
+    pub fn ask(&self, addon: &str, mut question: Value, note: Option<&str>, to: &Value) -> bool {
+        if !self.0.get(addon).is_some_and(|connector| connector.takes_questions) {
+            note.map(|note| self.note(addon, note, to));
+            return false;
+        }
+        question["to"] = to.clone();
+        question["note"] = note.into();
+        self.send(addon, question)
+    }
+
+    /// That question is over.
+    pub fn asked(&self, addon: &str, ask: u64, allowed: Option<bool>) {
+        self.send(addon, json!({"asked": ask, "allowed": allowed}));
+    }
+
+    fn send(&self, addon: &str, message: Value) -> bool {
+        self.0.get(addon).is_some_and(|connector| connector.replies.send(message).is_ok())
+    }
+
+    pub fn in_parts(&self, addon: &str) -> bool {
+        self.0.get(addon).is_some_and(|connector| connector.in_parts)
     }
 
     /// Says whether a reply is on its way, if the add-on shows that.
@@ -276,7 +329,15 @@ async fn connect(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Said {
-    Problem { problem: String },
+    Problem {
+        problem: String,
+    },
+    Answer {
+        answer: u64,
+        allow: bool,
+        #[serde(default)]
+        all: bool,
+    },
     Event(Event),
 }
 
@@ -328,6 +389,10 @@ async fn run_connector(
                     Ok(Said::Problem { problem }) => {
                         agent.note(format!("{}: {problem}", addon.about.name));
                     }
+                    Ok(Said::Answer { answer, allow, all }) => {
+                        let addon = addon.id.clone();
+                        agent.send(Tell::Answer { addon, ask: answer, allow, all });
+                    }
                     Ok(Said::Event(event)) => {
                         agent.send(Tell::Event { addon: addon.id.clone(), event });
                     }
@@ -356,6 +421,7 @@ pub struct Server {
     requests: mpsc::UnboundedSender<(Value, oneshot::Sender<Value>)>,
     pub tools: Vec<Value>,
     answers: Answers,
+    user: String,
 }
 
 impl Server {
@@ -365,7 +431,12 @@ impl Server {
         let stdin = child.stdin.take().expect("stdin is piped");
         let (requests, receiver) = mpsc::unbounded_channel();
         tokio::spawn(pass_requests(child, stdin, receiver));
-        let mut server = Server { requests, tools: vec![], answers: whose.answers.clone() };
+        let mut server = Server {
+            requests,
+            tools: vec![],
+            answers: whose.answers.clone(),
+            user: whose.user.clone(),
+        };
         let ready = async {
             let hello = json!({"protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "chameleon", "version": env!("CARGO_PKG_VERSION")}});
@@ -384,9 +455,9 @@ impl Server {
         Ok(Some(server))
     }
 
-    /// Whether it's running, with these answers.
-    pub fn is_open(&self, answers: &Answers) -> bool {
-        !self.requests.is_closed() && self.answers == *answers
+    /// Whether it's running, with these answers and this word for the user.
+    pub fn is_open(&self, answers: &Answers, user: &str) -> bool {
+        !self.requests.is_closed() && self.answers == *answers && self.user == user
     }
 
     async fn ask(&self, method: &str, params: Value) -> io::Result<Value> {
@@ -454,19 +525,30 @@ async fn pass_requests(
     }
 }
 
-/// Runs an add-on's `setup` and passes on each thing it says. `sign_in` is the setting whose
-/// button was pressed.
+/// What an add-on's `setup` is run for.
+#[derive(Clone, Copy)]
+pub enum Reason<'a> {
+    Check,
+    /// The setting whose button was pressed.
+    SignIn(&'a str),
+    /// Part of someone's name.
+    Search(&'a str),
+}
+
+/// Runs an add-on's `setup` and passes on each thing it says.
 pub async fn set_up(
     whose: &Whose,
     addon: &Addon,
-    sign_in: Option<&str>,
+    reason: Reason<'_>,
     tell: mpsc::UnboundedSender<Value>,
 ) -> io::Result<()> {
     let Some(text) = &addon.about.setup else { return Ok(()) };
     let mut command = whose.unchecked(addon, text).await?;
-    if let Some(setting) = sign_in {
-        command.env("SIGN_IN", setting);
-    }
+    match reason {
+        Reason::Check => &mut command,
+        Reason::SignIn(setting) => command.env("SIGN_IN", setting),
+        Reason::Search(name) => command.env("SEARCH", name),
+    };
     let mut child = command.spawn()?;
     let _family = Family::of(&child);
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
@@ -478,7 +560,7 @@ pub async fn set_up(
         }
         child.wait_with_output().await
     };
-    let limit = if sign_in.is_some() { SIGN_IN } else { SET_UP };
+    let limit = if matches!(reason, Reason::SignIn(_)) { SIGN_IN } else { SET_UP };
     let ended = timeout(limit, work).await.map_err(|_| invalid("it took too long"))??;
     if ended.status.success() {
         return Ok(());
@@ -612,7 +694,7 @@ tools = "bash tools.sh""#,
         assert_eq!(report, "start: works\ntrying\n\nafter: works\n\ntools: works\nring");
         let server = Server::open(&whose, &good).await.unwrap().unwrap();
         assert_eq!(server.call("ring", &json!({})).await.unwrap()[0]["text"], "ding");
-        assert!(server.is_open(&Answers::new()));
+        assert!(server.is_open(&Answers::new(), "user"));
 
         let asks = "[[settings]]\nid = \"key\"\nname = \"key\"";
         let locked = addon(folder.path(), &format!("start = \"echo $SETTING_KEY\"\n{asks}"));
@@ -638,9 +720,9 @@ id = "key"
 name = "key""#,
         );
         let (tell, mut told) = mpsc::unbounded_channel();
-        set_up(&whose, &bell, Some("key"), tell.clone()).await.unwrap();
+        set_up(&whose, &bell, Reason::SignIn("key"), tell.clone()).await.unwrap();
         assert_eq!(told.recv().await.unwrap()["says"], "key");
-        assert_eq!(set_up(&whose, &bell, None, tell).await.unwrap_err().to_string(), "no");
+        assert_eq!(set_up(&whose, &bell, Reason::Check, tell).await.unwrap_err().to_string(), "no");
     }
 
     #[tokio::test]

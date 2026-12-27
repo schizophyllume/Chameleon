@@ -28,9 +28,9 @@ pub fn command(text: &str) -> Command {
     }
 }
 
-/// Runs a command and returns what it printed. `stop` ends it early.
+/// Runs a command and returns what it printed. `stop` ends it early, and says why.
 /// Anything it started is stopped too, so nothing is left running.
-pub async fn run(mut shell: Command, stop: impl Future) -> io::Result<String> {
+pub async fn run(mut shell: Command, stop: impl Future<Output = String>) -> io::Result<String> {
     shell.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = shell.spawn()?;
     let family = Family::of(&child);
@@ -48,7 +48,7 @@ pub async fn run(mut shell: Command, stop: impl Future) -> io::Result<String> {
         _ = tokio::time::sleep(LONGEST) => {
             format!("(stopped after {} minutes)", LONGEST.as_secs() / 60)
         }
-        _ = stop => "(the user stopped this)".into(),
+        why = stop => format!("({why})"),
     };
     drop(family);
     // The last of the output may still be on its way.
@@ -184,7 +184,11 @@ mod tests {
     use std::future::{pending, ready};
     use std::path::Path;
 
-    async fn run(text: &str, folder: &Path, stop: impl Future) -> io::Result<String> {
+    async fn run(
+        text: &str,
+        folder: &Path,
+        stop: impl Future<Output = String>,
+    ) -> io::Result<String> {
         let mut shell = command(text);
         shell.current_dir(folder);
         super::run(shell, stop).await
@@ -193,10 +197,10 @@ mod tests {
     #[tokio::test]
     async fn shows_output_and_failure() {
         let here = Path::new("/tmp");
-        assert_eq!(run("pwd", here, pending::<()>()).await.unwrap(), "/tmp\n");
-        let failed = run("echo no >&2; exit 3", here, pending::<()>()).await.unwrap();
+        assert_eq!(run("pwd", here, pending()).await.unwrap(), "/tmp\n");
+        let failed = run("echo no >&2; exit 3", here, pending()).await.unwrap();
         assert_eq!(failed, "no\n(exit status: 3)");
-        let long = run("yes | head -c 200000", here, pending::<()>()).await.unwrap();
+        let long = run("yes | head -c 200000", here, pending()).await.unwrap();
         assert!(long.starts_with("(the first 170000 bytes") && long.len() < 31_000);
     }
 
@@ -204,8 +208,14 @@ mod tests {
     async fn leaves_nothing_running() {
         let marker = format!("30.{}", std::process::id());
         let command = format!("sleep {marker} & echo started");
-        assert_eq!(run(&command, Path::new("/tmp"), pending::<()>()).await.unwrap(), "started\n");
-        let stopped = run(&format!("sleep {marker}"), Path::new("/tmp"), ready(())).await.unwrap();
+        assert_eq!(run(&command, Path::new("/tmp"), pending()).await.unwrap(), "started\n");
+        let stopped = run(
+            &format!("sleep {marker}"),
+            Path::new("/tmp"),
+            ready("the user stopped this".into()),
+        )
+        .await
+        .unwrap();
         assert_eq!(stopped, "(the user stopped this)");
         tokio::time::sleep(Duration::from_millis(100)).await;
         let left = std::process::Command::new("pgrep").args(["-f", &marker]).output().unwrap();

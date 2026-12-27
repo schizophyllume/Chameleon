@@ -6,8 +6,21 @@ import { refer } from "./say.js";
 /** Shows someone, and maybe says something to them first. */
 export const openAgent = (id, say) => dispatchEvent(new CustomEvent("open-agent", { detail: { id, say } }));
 
-const SOONEST = { "": "Every time", "10m": "At most every 10 minutes", "1h": "At most every hour", "1d": "At most once a day" };
-const PAUSES = { "10s": "10 seconds of quiet", "30s": "30 seconds of quiet", "2m": "2 minutes of quiet", "10m": "10 minutes of quiet" };
+/** When a rule wakes someone, as one choice: `settle` and `at_most_every`. */
+const WHENS = {
+  " ": "Right away",
+  "30s ": "After 30 seconds of quiet",
+  "2m ": "After 2 minutes of quiet",
+  "10m ": "After 10 minutes of quiet",
+  " 10m": "At most every 10 minutes",
+  " 1h": "At most every hour",
+  " 1d": "At most once a day",
+};
+/** One that was set another way, such as by them or in the file. */
+const sayWhen = (when) => {
+  const [settle, most] = when.split(" ");
+  return [settle && `After ${settle} of quiet`, most && `at most every ${most}`].filter(Boolean).join(", ").replace(/^a/, "A");
+};
 const sayClock = (time) => new Date(`2000-01-01T${time}`).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const HALF_HOURS = Object.fromEntries(Array.from({ length: 48 }, (_, half) => {
   const time = `${String(half >> 1).padStart(2, "0")}:${half % 2 ? "30" : "00"}`;
@@ -26,109 +39,157 @@ function pick(label, names, value, other, changed) {
   return select;
 }
 
-const ids = (label, value, about, changed) => {
-  const input = box("input", { value: value.join(", "), autocomplete: "off", spellcheck: false });
+/** Their IDs, typed with commas between. */
+const ids = (label, value, changed) => {
+  const input = box("input", { value: value.join(", "), placeholder: "Anyone, or IDs: 12, 34", autocomplete: "off", spellcheck: false });
   input.addEventListener("input", () => changed(input.value.split(",").map((one) => one.trim()).filter(Boolean)));
-  return field(label, input, about);
+  return field(label, input);
 };
 
+/** What wakes someone, in a few words: "discord.mention" is just Discord. */
+export const sayWakes = (wake) => [...new Set(wake.map(({ on }) => on.split(".")[0]))].map((name) => name[0].toUpperCase() + name.slice(1)).join(", ");
+
+/** Whether something can't happen, with how its add-on is set up. */
+export function isOff({ needs }, settings, answers = {}) {
+  const asked = settings.find((one) => one.id === needs);
+  if (!asked) return false;
+  const answer = answers[needs] ?? asked.choices[0]?.id ?? "";
+  return answer === "no" || !answer.length;
+}
+
 /** What wakes someone. `addons` are the IDs that are on, and `changed` gets `{ wake, missed }`. */
-export function wakeFields({ wake, missed }, addons, agent, changed, problem) {
+export function wakeFields({ wake, missed, addon_settings }, addons, agent, changed, problem) {
   let rules = wake.map((rule) => ({ ...rule }));
-  /** What the add-ons that are on can wake someone for. */
+  /** The add-ons that are on and can wake someone. */
   let offered = [];
+  /** The rules whose details are showing. */
+  const open = new Set();
+  /** The same for everything here. Each rule keeps its own, for the ones made in the file. */
+  let quiet = rules.find((rule) => rule.quiet)?.quiet ?? null;
   const list = make("div", "stack");
   const tell = () => changed({ wake: rules.filter((rule) => rule.on.trim()).map((rule) => ({ ...rule, on: rule.on.trim() })), missed });
-  const add = (on) => rules.push({ on, from: [], message: null, settle: null, at_most_every: null, quiet: null });
+  const add = (on, settle = null) => {
+    const rule = { on, from: [], message: null, settle, at_most_every: null, quiet };
+    rules.push(rule);
+    return rule;
+  };
   const remove = (rule) => {
     rules = rules.filter((one) => one !== rule);
     tell();
     draw();
   };
-  const set = (rule, part, value) => {
-    rule[part] = value;
+  const set = (rule, more) => {
+    Object.assign(rule, more);
     tell();
   };
-  /** A switch with more under it while it's on. */
-  const opens = (title, about, on, changed, ...inside) => {
-    const more = make("div", "inside stack", ...inside);
-    more.hidden = !on;
-    return make("div", "stack", toggle(title, about, on, (now) => {
-      more.hidden = !now;
-      changed(now);
-    }), more);
-  };
   const details = (rule) => {
-    let settle = rule.settle ?? "30s";
-    const quiet = rule.quiet ?? { from: "23:00", to: "08:00", except: [] };
-    quiet.except ??= [];
-    const hours = (part, label) => pick(label, HALF_HOURS, quiet[part], sayClock, (time) => {
-      quiet[part] = time;
-      tell();
-    });
-    const words = box("textarea", { value: rule.message ?? "", rows: 2, placeholder: "Optional", spellcheck: false });
-    words.addEventListener("input", () => set(rule, "message", words.value.trim() || null));
-    const fold = make("details", "fold", make("summary", "", icon("next"), "More"),
-      make("div", "stack",
-        field(refer("What to tell them"), words),
-        ids("Only from these IDs", rule.from ?? [], "Commas between them. Empty is anyone.", (from) => set(rule, "from", from)),
-        pick("How often", SOONEST, rule.at_most_every ?? "", (every) => `At most every ${every}`, (every) => set(rule, "at_most_every", every || null))));
-    fold.open = Boolean(rule.message || rule.from?.length || rule.at_most_every);
-    return [
-      opens("Wait until it goes quiet", refer("A burst of messages wakes them once."), Boolean(rule.settle), (on) => set(rule, "settle", on ? settle : null),
-        pick("How long", PAUSES, settle, (pause) => `${pause} of quiet`, (pause) => set(rule, "settle", (settle = pause)))),
-      opens("Quiet hours", refer("What comes then wakes them after."), Boolean(rule.quiet), (on) => set(rule, "quiet", on ? quiet : null),
-        make("div", "hours", field("From", hours("from", "Start")), field("To", hours("to", "End"))),
-        ids("Who still gets through", quiet.except, "Their IDs, with commas between.", (except) => {
-          quiet.except = except;
-          tell();
-        })),
-      fold];
+    const words = box("textarea", { value: rule.message ?? "", rows: 2, placeholder: "Such as: only answer if it's about the garden", spellcheck: false });
+    words.addEventListener("input", () => set(rule, { message: words.value.trim() || null }));
+    return make("div", "stack", field(refer("A note for them, each time"), words), ids("Only when it's from", rule.from ?? [], (from) => set(rule, { from })));
   };
-  const keep = toggle(refer("Keep what doesn't wake them"), refer("They see it next time they're up. Off drops it."), missed !== "drop", (on) => {
+  /** One thing that can happen: what it is, a switch or `end`, and while it's on, when it wakes them. */
+  const row = (title, rule, end, ...inside) => {
+    if (!rule) return make("div", "wakes", make("div", "wakes-top", make("span", "", title), end));
+    const when = pick(`When: ${title}`, WHENS, `${rule.settle ?? ""} ${rule.at_most_every ?? ""}`, sayWhen, (when) => {
+      const [settle, most] = when.split(" ");
+      set(rule, { settle: settle || null, at_most_every: most || null });
+    });
+    const under = make("div", "stack");
+    const show = () => {
+      under.hidden = !open.has(rule);
+      if (open.has(rule) && !under.childElementCount) under.append(details(rule));
+      more.setAttribute("aria-expanded", open.has(rule));
+    };
+    const more = iconButton("settings", "A note, or only from some people", () => {
+      open.has(rule) ? open.delete(rule) : open.add(rule);
+      show();
+    });
+    // So it isn't forgotten that it's there.
+    if (rule.message || rule.from?.length) open.add(rule);
+    show();
+    return make("div", "wakes", make("div", "wakes-top", make("span", "", title), end), ...inside, make("div", "wakes-when", when, more), under);
+  };
+  const onOff = (label, on, act) => {
+    const input = box("input", { type: "checkbox", checked: on });
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-label", label);
+    input.addEventListener("change", () => act(input.checked));
+    return input;
+  };
+  const custom = (rule) => {
+    const command = make("code", "command");
+    const on = box("input", { value: rule.on, placeholder: "door.rang", autocomplete: "off", spellcheck: false });
+    on.setAttribute("aria-label", "A name for it");
+    const say = () => (command.textContent = `chameleon wake ${agent ?? "NAME"} ${rule.on.replace("*", "rang") || "door.rang"} "Someone's at the door"`);
+    on.addEventListener("input", () => {
+      set(rule, { on: on.value });
+      say();
+    });
+    say();
+    return row("A script of yours", rule, iconButton("remove", "Remove this", () => remove(rule)),
+      make("div", "wakes-script", field("A name for it", on), make("small", "", "The script runs this:"), command));
+  };
+
+  // Quiet hours, once for all of it.
+  const hours = make("div", "stack");
+  const quieten = (now) => {
+    quiet = now;
+    rules.forEach((rule) => (rule.quiet = quiet));
+    tell();
+    drawHours();
+  };
+  /** The user's own IDs, where an add-on knows them. */
+  const mine = () => offered.flatMap((addon) => addon.settings.filter(({ kind }) => kind === "you").map(({ id }) => addon_settings?.[addon.id]?.[id])).filter(Boolean);
+  const drawHours = () => {
+    const pickHour = (part, label) => pick(label, HALF_HOURS, quiet[part], sayClock, (time) => quieten({ ...quiet, [part]: time }));
+    const except = quiet?.except ?? [];
+    const me = mine();
+    const at = [...hours.querySelectorAll("input, select")].indexOf(document.activeElement);
+    hours.replaceChildren(
+      toggle("Quiet hours", refer("Nothing here wakes them then. It waits until after."), Boolean(quiet), (on) => quieten(on ? { from: "23:00", to: "08:00", except: me } : null)),
+      ...(quiet ? [make("div", "inside stack",
+        make("div", "hours", field("From", pickHour("from", "From")), field("To", pickHour("to", "To"))),
+        ...(me.length ? [toggle(refer("You can still wake them"), "", me.some((id) => except.includes(id)), (on) => quieten({ ...quiet, except: [...except.filter((id) => !me.includes(id)), ...(on ? me : [])] }))] : []))] : []));
+    hours.querySelectorAll("input, select")[at]?.focus();
+  };
+  const keep = toggle(refer("Show them what they missed"), refer("Next time they're awake."), missed !== "drop", (on) => {
     missed = on ? "keep" : "drop";
     tell();
   });
   const draw = () => {
-    const shown = offered.map(({ on, about, name }) => {
-      const rule = rules.find((one) => one.on === on);
-      const row = toggle(refer(about ?? on), name, Boolean(rule), (wanted) => {
-        if (!wanted) return remove(rule);
-        add(on);
-        tell();
-        draw();
+    const known = new Set();
+    const shown = offered.flatMap((addon) => {
+      const rows = addon.events.flatMap((event) => {
+        const { on, about, settle } = event;
+        const rule = rules.find((one) => one.on === on);
+        known.add(rule);
+        if (isOff(event, addon.settings, addon_settings?.[addon.id])) return [];
+        const title = refer(about ?? on);
+        return [row(title, rule, onOff(title, Boolean(rule), (wanted) => {
+          if (!wanted) return remove(rule);
+          add(on, settle);
+          tell();
+          draw();
+        }))];
       });
-      return { rule, row: rule ? make("div", "rule", row, ...details(rule)) : row };
+      return rows.length ? [make("div", "wake-group", make("h3", "", addon.name), ...rows)] : [];
     });
     // Someone can have a second rule for the same thing, from other people.
-    const custom = rules.filter((rule) => !shown.some((one) => one.rule === rule));
-    list.replaceChildren(
-      ...shown.map(({ row }) => row),
-      ...custom.map((rule) => {
-        const command = make("code", "command");
-        const on = box("input", { value: rule.on, placeholder: "door.rang", autocomplete: "off", spellcheck: false });
-        const say = () => (command.textContent = `chameleon wake ${agent ?? "NAME"} ${rule.on.replace("*", "rang") || "door.rang"} "Someone rang"`);
-        on.addEventListener("input", () => {
-          set(rule, "on", on.value);
-          say();
-        });
-        say();
-        return make("div", "rule", make("div", "rule-top", field("What happens", on), iconButton("remove", "Remove this", () => remove(rule))),
-          make("div", "", make("small", "", "Any script or program can say it happened:"), command), ...details(rule));
-      }));
-    keep.hidden = !rules.length && !offered.length;
+    const others = rules.filter((rule) => !known.has(rule));
+    list.replaceChildren(...shown, ...(others.length ? [make("div", "wake-group", make("h3", "", "Yours"), ...others.map(custom))] : []));
+    hours.hidden = keep.hidden = !rules.length && !shown.length;
+    drawHours();
   };
   draw();
   invoke("extras").then((extras) => {
-    const on = extras.addons.filter((addon) => addons.includes(addon.id));
-    offered = on.flatMap((addon) => addon.events.map((event) => ({ ...event, name: addon.name })));
+    offered = extras.addons.filter((addon) => addons.includes(addon.id) && addon.events.length);
     draw();
   }, problem);
   return make("div", "stack", list, button("add", () => {
     add("");
     draw();
-    list.lastElementChild.querySelector("input").focus();
-  }, icon("plus"), "Custom"), keep);
+    list.lastElementChild.lastElementChild.querySelector("input").focus();
+  }, icon("plus"), "A script of yours"), hours, keep);
 }
 
 /** Makes a helper for someone and opens their chat. `say` is the first thing they're told. */

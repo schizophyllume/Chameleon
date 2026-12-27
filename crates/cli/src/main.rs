@@ -1,5 +1,6 @@
 mod addon;
 mod chat;
+mod keys;
 mod service;
 mod setup;
 
@@ -36,6 +37,10 @@ Chameleon: a small home for your agents.
   chameleon addon on NAME ADDON  turn one on, such as discord, x or network
   chameleon addon add FOLDER add an add-on or skills from a folder
   chameleon addon try FOLDER run every part of an add-on once
+  chameleon keys             see your keys, and who can use them
+  chameleon key add NAME AGENT  add one, or let someone else use it
+  chameleon key remove NAME
+  chameleon vault install    keep keys where agents can use them but not read them (or remove)
   chameleon install PART     claude, codex, antigravity, pi or container
   chameleon update PART      claude, codex or antigravity
   chameleon service install  start Chameleon whenever you log in
@@ -120,6 +125,22 @@ async fn run() -> Result<()> {
             println!("{}", addons::try_out(&Whose::nobody(&home), &addon).await);
             Ok(())
         }
+        ["keys"] => {
+            let home = Home::find()?;
+            tokio::task::block_in_place(|| keys::list(&home))
+        }
+        ["key", "add", name, agent] => {
+            let home = Home::find()?;
+            tokio::task::block_in_place(|| keys::add(&home, name, agent))
+        }
+        ["key", "remove", name] => {
+            let home = Home::find()?;
+            tokio::task::block_in_place(|| keys::remove(&home, name))
+        }
+        ["vault", step @ ("install" | "remove")] => {
+            let home = Home::find()?;
+            tokio::task::block_in_place(|| keys::vault(&home, step))
+        }
         [step @ ("install" | "update"), part] => {
             let part = Part::named(part).ok_or_else(|| format!("there's no part called {part}"))?;
             install(&Home::find()?, step, part).await
@@ -166,7 +187,7 @@ fn sleep(home: &Home, name: &str, asleep: bool) -> Result<()> {
 
 async fn delete(home: &Home, name: &str) -> Result<()> {
     let agent = home.open(name)?;
-    println!("This is permanent. Their memory, keepsakes and past chats go too.");
+    println!("This is permanent. Their memory, keepsakes, past chats and own folder go too.");
     if !home.helpers_of(&agent.id())?.is_empty() {
         println!("So do their helpers.");
     }

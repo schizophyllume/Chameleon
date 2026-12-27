@@ -30,7 +30,8 @@ impl Container {
         profile: &Profile,
         received: &Path,
         command: &str,
-        stop: impl Future,
+        keys: &[(String, String)],
+        stop: impl Future<Output = String>,
     ) -> io::Result<String> {
         let program = runtime()
             .ok_or_else(|| invalid("commands run in a container, which needs Podman or Docker"))?;
@@ -46,8 +47,13 @@ impl Container {
         let mut exec = quiet(program);
         #[cfg(unix)]
         exec.process_group(0);
-        let folder = access.folders.first().map_or(HOME.into(), |folder| inside(folder));
-        exec.args(["exec", "--workdir", &folder, &setup.name, "bash", "-c", command]);
+        let folder = access.all().next().map_or(HOME.into(), |folder| inside(folder));
+        exec.args(["exec", "--workdir", &folder]);
+        for (name, key) in keys {
+            // Only by name, because anyone can see what a program was started with.
+            exec.env(name, key).args(["--env", name]);
+        }
+        exec.args([&setup.name, "bash", "-c", command]);
         let result = shell::run(exec, stop).await;
         let mut running = self.0.lock().await;
         *running -= 1;
@@ -86,7 +92,7 @@ impl Setup {
         }
         args.push(mount(&home, HOME, false));
         args.push(mount(received, "/received", true));
-        for folder in &profile.settings.access.folders {
+        for folder in profile.settings.access.all() {
             args.push(mount(folder, &inside(folder), false));
         }
         args.push(profile.settings.access.image().into());

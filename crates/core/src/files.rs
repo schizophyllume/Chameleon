@@ -7,6 +7,10 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
 
 /// Replaces a file in one step, so a crash can't leave half of it.
 pub fn write(path: &Path, contents: &str) -> io::Result<()> {
+    write_bytes(path, contents.as_bytes())
+}
+
+pub fn write_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut partial = path.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);

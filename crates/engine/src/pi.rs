@@ -1,6 +1,8 @@
 //! pi, for API keys, resellers and local models.
 
-use crate::{Agent, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text};
+use crate::{
+    Agent, Context, Event, Launch, Message, Protocol, Step, TOOL_SECONDS, Usage, count, text,
+};
 use serde_json::{Value, json};
 use std::{fs, io};
 
@@ -61,7 +63,6 @@ pub fn launch(agent: &Agent, source: &Source) -> io::Result<Launch> {
     let mut args: Vec<String> = [
         "--mode",
         "rpc",
-        "--no-session",
         "--no-builtin-tools",
         "--no-extensions",
         "--no-skills",
@@ -77,6 +78,14 @@ pub fn launch(agent: &Agent, source: &Source) -> io::Result<Launch> {
     ]
     .map(String::from)
     .to_vec();
+    match &agent.resume {
+        Some(chat) => args.extend(["--session", chat].map(String::from)),
+        None if !agent.keep => args.push("--no-session".into()),
+        None => {}
+    }
+    if let Some(effort) = &agent.effort {
+        args.extend(["--thinking", effort].map(String::from));
+    }
     let mut servers = json!({});
     if let Some(tools) = &agent.tools {
         servers["chameleon"] = tools.config();
@@ -107,7 +116,10 @@ pub fn is_claude_plan_login(credential: &str) -> bool {
 
 #[derive(Default)]
 pub struct Pi {
-    sees_images: bool,
+    /// Whether pi knows this model. For an endpoint it guesses.
+    knows: bool,
+    /// How much fits in the chat.
+    most: Option<u64>,
     usage: Usage,
     error: Option<String>,
     /// How many messages joined the reply that pi hasn't answered for yet.
@@ -118,18 +130,17 @@ pub struct Pi {
 
 impl Pi {
     pub fn new(source: &Source) -> Self {
-        // An endpoint doesn't say what its model can see, so pi treats it as text only.
-        let sees_images = matches!(source, Source::Provider { .. });
-        Pi { sees_images, ..Pi::default() }
+        Pi { knows: matches!(source, Source::Provider { .. }), ..Pi::default() }
     }
 
     fn said(&self, message: &Message) -> (Value, Vec<Event>) {
         let mut events = vec![];
-        if !self.sees_images && !message.images.is_empty() {
+        // An endpoint doesn't say what its model can see, so pi treats it as text only.
+        if !self.knows && !message.images.is_empty() {
             let notice = "this model gets the file's name, but can't see the picture";
             events.push(Event::Notice(notice.into()));
         }
-        let images = message.images.iter().filter(|_| self.sees_images);
+        let images = message.images.iter().filter(|_| self.knows);
         let images = images
             .map(|image| json!({"type": "image", "data": image.data, "mimeType": image.mime}));
         let images: Vec<Value> = images.collect();
@@ -190,7 +201,13 @@ impl Protocol for Pi {
             Some("response") if message["success"] == false => {
                 Step::event(Event::Failed(text(&message["error"])))
             }
-            Some("response") if message["command"] == "get_state" => Step::event(Event::Ready),
+            Some("response") if message["command"] == "get_state" => {
+                let most = message["data"]["model"]["contextWindow"].as_u64();
+                self.most = most.filter(|_| self.knows);
+                let chat = message["data"]["sessionId"].as_str();
+                let chat = chat.map(|chat| Event::Chat(chat.into()));
+                Step { send: vec![], events: chat.into_iter().chain([Event::Ready]).collect() }
+            }
             // Nothing else follows a prompt that pi handled itself.
             Some("response") if message["data"]["disposition"] == "handled" => self.finish(),
             Some("message_update") if message["assistantMessageEvent"]["type"] == "text_delta" => {
@@ -207,7 +224,10 @@ impl Protocol for Pi {
                 // pi may still retry, which replaces this.
                 self.error = matches!(reply["stopReason"].as_str(), Some("error" | "aborted"))
                     .then(|| reply["errorMessage"].as_str().unwrap_or("stopped").to_owned());
-                Step::default()
+                let parts = ["input", "cacheRead", "cacheWrite", "output"];
+                let used = parts.iter().map(|part| count(&usage[part])).sum();
+                let context = Context::event(used, self.most);
+                Step { send: vec![], events: context.into_iter().collect() }
             }
             Some("auto_retry_start") => Step::event(Event::Notice(format!(
                 "trying again: {}",
@@ -216,7 +236,7 @@ impl Protocol for Pi {
             // Otherwise it runs into the last one.
             Some("message_start") if message["message"]["role"] == "assistant" => {
                 match std::mem::take(&mut self.spoke) {
-                    true => Step::event(Event::Text("\n\n".into())),
+                    true => Step::event(Event::Break),
                     false => Step::default(),
                 }
             }
@@ -245,7 +265,8 @@ mod tests {
         assert!(pi.receive(&failed).events.is_empty());
         let good = json!({"type": "message_end", "message": {"role": "assistant",
             "stopReason": "stop", "usage": {"input": 5, "cacheRead": 10, "output": 2}}});
-        pi.receive(&good);
+        let full = Event::Context(Context { used: 17, most: None });
+        assert_eq!(pi.receive(&good).events, [full]);
         assert_eq!(
             pi.receive(&json!({"type": "agent_settled"})).events,
             [Event::Usage(Usage { input: 15, cached: 10, output: 2 }), Event::Done]
@@ -272,8 +293,12 @@ mod tests {
         let agent = Agent {
             instructions: String::new(),
             model: Some("m".into()),
+            effort: None,
             tools: None,
+            web: vec![],
             long_cache: true,
+            keep: false,
+            resume: None,
             cwd: dir.clone(),
             scratch: dir.clone(),
         };

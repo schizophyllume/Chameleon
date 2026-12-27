@@ -21,6 +21,10 @@ pub struct Theme {
     pub font: String,
     pub code_font: String,
     pub text_size: u8,
+    /// What the side panel shows about an agent. The rest is in their settings.
+    pub side: Vec<String>,
+    /// Whether the list shows how much of the user's plans is used.
+    pub limits: bool,
 }
 
 impl Default for Theme {
@@ -37,6 +41,10 @@ impl Default for Theme {
             font: String::new(),
             code_font: String::new(),
             text_size: 15,
+            side: ["model", "effort", "heartbeat", "cache", "context", "tokens"]
+                .map(String::from)
+                .into(),
+            limits: false,
         }
     }
 }

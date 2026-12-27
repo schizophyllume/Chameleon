@@ -3,6 +3,7 @@ name = "chameleon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "chameleon"
 
 [dependencies]
 chameleon-core = { path = "../core" }
@@ -10,6 +11,7 @@ chameleon-daemon = { path = "../daemon" }
 chameleon-engine = { path = "../engine" }
 chameleon-discord = { path = "../../addons/discord" }
 chameleon-network = { path = "../../addons/network" }
+chameleon-vault = { path = "../vault" }
 chameleon-x = { path = "../../addons/x" }
 rpassword = "7"
 serde_json = "1"

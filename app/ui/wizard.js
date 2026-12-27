@@ -1,10 +1,10 @@
 // Making someone new, one question at a time. To add a question, add it to QUESTIONS, its first
 // answer to `answers` in openWizard, and what gets saved to makeThem.
 import { icon } from "./icons.js";
-import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
+import { accessFields, box, button, choices, face, field, heartbeatFields, iconButton, invoke, make, mark, modelChoices, pickOrType, pictureFields, pronounFields, sayAccess, sayTime, toggle } from "./parts.js";
 import { refer, referAll, say, speakOf } from "./say.js";
 import { extraFields } from "./addons.js";
-import { BRING, bringFields, fileName, wakeFields, WISH } from "./extras.js";
+import { BRING, bringFields, fileName, sayWakes, wakeFields, WISH } from "./extras.js";
 import { projectsToggle, youFields } from "./settings.js";
 import { setUp, updateOffer } from "./setup.js";
 import { cornerCards, fontFields, themeCards } from "./theme.js";
@@ -35,7 +35,6 @@ const SERVERS = [
   { id: "http://localhost:1234/v1", name: "LM Studio", about: "localhost:1234" },
   { id: "http://localhost:8080/v1", name: "llama.cpp", about: "localhost:8080" },
 ];
-const PICTURES = [{ name: "Pictures", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }];
 
 const named = (list, id) => list.find((item) => item.id === id)?.name ?? id;
 const usesPi = (part) => part === "provider" || part === "endpoint";
@@ -110,7 +109,7 @@ const QUESTIONS = {
         privately.classList.add("inside");
         const at = [...record.querySelectorAll("input")].indexOf(document.activeElement);
         record.replaceChildren(
-          toggle("Keep a full record of every chat", transcripts && private_transcripts ? "" : refer("They can look back through it."), transcripts, (on) => change({ transcripts: on })),
+          toggle("Keep a full record of every chat", transcripts && private_transcripts ? "Chats carry on after a restart." : refer("They can look back through it, and chats carry on after a restart."), transcripts, (on) => change({ transcripts: on })),
           ...(transcripts ? [privately] : []),
           ...(["archive", "file"].includes(memory) ? [reviewToggle(answers, (on) => change({ background_review: on }))] : []));
         record.querySelectorAll("input")[at]?.focus();
@@ -264,22 +263,8 @@ const QUESTIONS = {
     check: (answers) => answers.name_later || invoke("check_name", { name: answers.name }),
     draw(answers, wizard) {
       settle(answers);
-      const picture = make("div", "pictures");
-      const drawPicture = () => picture.replaceChildren(
-        button("quiet-button", async () => {
-          try {
-            const file = await window.__TAURI__.dialog.open({ filters: PICTURES });
-            if (file) wizard.set({ preview: await invoke("chosen_picture", { file }), picture: file });
-            drawPicture();
-          } catch (error) {
-            wizard.problem(error);
-          }
-        }, icon("image"), answers.picture ? "Choose another picture" : "Choose a picture"),
-        ...(answers.picture ? [button("link", () => {
-          wizard.set({ picture: null, preview: null });
-          drawPicture();
-        }, "Take it away")] : []));
-      drawPicture();
+      const picture = pictureFields(Boolean(answers.picture), async (file) =>
+        wizard.set({ preview: file && (await invoke("chosen_picture", { file })), picture: file }), wizard.problem);
       const words = box("textarea", { rows: 6, value: answers.soul });
       words.addEventListener("input", () => wizard.set({ soul: words.value }));
       const load = button("quiet-button", async () => {
@@ -342,9 +327,9 @@ const QUESTIONS = {
   },
   wake: {
     icon: "bell",
-    title: () => "What else can wake them?",
-    about: () => "Add-ons can, and so can any script.",
-    review: ({ wake }) => ["Wakes for", wake.map((rule) => rule.on).join(", ") || NOTHING.wake],
+    title: () => "What should wake them?",
+    about: ({ addons }) => (addons.length ? "" : "Add-ons like Discord can. You haven't added one, so there's only your own scripts."),
+    review: ({ wake }) => ["Wakes for", sayWakes(wake) || NOTHING.wake],
     draw: (answers, wizard) => [wakeFields(answers, answers.addons, slug(answers.name || say("New agent")), (now) => wizard.set(now), wizard.problem)],
   },
   told: {
@@ -364,9 +349,9 @@ const QUESTIONS = {
       live: true,
       time: { on: answers.tell_time, changed: (tell_time) => wizard.set({ tell_time }) },
       tools: {
-        off: answers.tools_off, kind: answers.engine,
-        changed(tools_off) {
-          wizard.set({ tools_off });
+        tools_off: answers.tools_off, web: answers.web, kind: answers.engine,
+        changed(set, to) {
+          wizard.set({ [set]: to });
           return true;
         },
       },
@@ -438,6 +423,7 @@ const settingsOf = (answers) => ({
   addons: answers.addons,
   skills: answers.skills,
   tools_off: answers.tools_off,
+  web: answers.web,
   wake: answers.wake,
   missed: answers.missed,
 });
@@ -460,9 +446,9 @@ let now;
 export function openWizard({ first, made, cancel }) {
   answers ??= {
     memory: "archive", transcripts: true, private_transcripts: false, background_review: false, can_edit_self: true, keepsakes: true, engine: undefined, provider: "openrouter", url: SERVERS[0].id, key: "",
-    model: undefined, modelName: undefined, needs: {}, settingUp: [], contained: false, access: { reach: "container", folders: [], shell: true, ask: "never" },
+    model: undefined, modelName: undefined, needs: {}, settingUp: [], contained: false, access: { reach: "container", folders: [], shell: true, projects: false, ask: "never" },
     you: { name: null, pronouns: null }, projects: false, name: "", name_later: false, pronouns: null, pronouns_later: false, tell_time: false, picture: null, preview: null, soul: "", heartbeat: null,
-    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, addon_settings: {}, form: crypto.randomUUID(), skills: [], tools_off: [], wake: [], missed: "keep", prompt: {},
+    memoryWish: "", addonWish: "", source: null, addons: [], addonNames: {}, addon_settings: {}, form: crypto.randomUUID(), skills: [], tools_off: [], web: [], wake: [], missed: "keep", prompt: {},
   };
   answers.first = first;
   if (!asked(answers).includes(now)) now = asked(answers)[0];

@@ -50,18 +50,23 @@ pub async fn hook(tools: &Tools<'_>, asked: &Value) -> Value {
         if !checks {
             return allow();
         }
+        let agreed = tools.agent.is_allowed(&tools.kind(name, &arguments));
         let mut checked = checked.lock().unwrap();
         checked.sent.push((name.into(), arguments.clone()));
+        if agreed {
+            return allow();
+        }
         return match take(&mut checked.allowed, name, &arguments) {
             true => answer(json!({"permissionDecision": "allow",
-                "additionalContext": "The user was asked about this, and said yes."})),
+                "additionalContext": tools.agent.tell("The user was asked about this, and said yes.")})),
             false => json!({}),
         };
     }
     // It said no.
     checked.lock().unwrap().take(name, &arguments);
     let Ok(Some(what)) = what else { return json!({}) };
-    let said = tools.agent.ask(what, Some(reason(given("why")))).await;
+    let (why, all) = (reason(given("why")), tools.kind(name, &arguments));
+    let said = tools.agent.ask_each(what, Some(why), &all).await;
     let mut checked = checked.lock().unwrap();
     match (event, said) {
         ("PermissionRequest", Ok(())) => {
@@ -124,7 +129,7 @@ mod tests {
             let (mut updates, _) = agent.follow();
             let answering = async {
                 loop {
-                    if let Ok(Update::Ask { ask, what, why }) = updates.recv().await {
+                    if let Ok(Update::Ask { ask, what, why, .. }) = updates.recv().await {
                         assert_eq!(
                             (what.as_str(), why.as_deref()),
                             ("run a command\ntouch a", Some("Deletes things"))
@@ -134,14 +139,14 @@ mod tests {
                 }
             };
             let denied = hook(&agent, "PermissionDenied", "auto", "touch a");
-            let (said, ()) = tokio::join!(denied, answering);
+            let (said, _) = tokio::join!(denied, answering);
             assert_eq!(said["retry"] == true, allow);
         }
         assert!(hook(&agent, "PreToolUse", "auto", "touch b").await.is_null(), "a different one");
         let again = hook(&agent, "PreToolUse", "auto", "touch a").await;
         assert_eq!(again["permissionDecision"], "allow");
         assert!(call(&agent, "run_command", json!({"command": "touch a"})).await.0);
-        assert!(folder.path().join("a").exists());
+        assert!(agent.profile().unwrap().own_folder().join("a").exists());
         assert!(hook(&agent, "PreToolUse", "auto", "touch a").await.is_null(), "only once");
 
         // Without its check, the tool does its own.

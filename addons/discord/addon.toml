@@ -2,13 +2,15 @@ name = "Discord"
 about = "Lets your agent talk to people through a Discord bot account"
 connector = "chameleon addon run discord connector"
 shows_replying = true
+replies_in_parts = true
+takes_questions = true
 tools = "chameleon addon run discord tools"
 setup = "chameleon addon run discord setup"
 events = [
     { on = "discord.mention", about = "Someone mentions them", wakes = true },
-    { on = "discord.dm", about = "Someone sends them a DM", wakes = true },
-    { on = "discord.message", about = "Anything said in the channels you pick" },
-    { on = "discord.reaction", about = "Someone reacts to something they said" },
+    { on = "discord.dm", about = "Someone sends them a DM", wakes = true, needs = "dms" },
+    { on = "discord.message", about = "A message in a channel set to Everything", wakes = true, settle = "30s", needs = "channels" },
+    { on = "discord.reaction", about = "Someone reacts to what they said" },
 ]
 
 [[settings]]
@@ -19,14 +21,63 @@ link = { name = "Discord's developer page", url = "https://discord.com/developer
 steps = [
     "Make a New Application, with their name.",
     "On its Bot page, turn on Message Content Intent. Without it, they only see messages that mention them, and DMs.",
-    "On the same page, press Reset Token and copy it.",
+    "On the same page, press Reset Token and copy it. If another app uses this bot, that also stops it. Otherwise both would answer.",
 ]
 
 [[settings]]
-id = "channels"
-name = "Channels where they hear everything"
-about = "Mentions and DMs reach them from anywhere."
+id = "you"
+name = "Your user ID"
+about = "So they always know it's you, whatever name you go by. If they need a yes from you while talking on Discord, you get a DM that only you can answer. To copy it, turn on Developer Mode in Discord's settings, then right-click yourself."
+kind = "you"
+
+[[settings]]
+id = "people"
+name = "Who can talk to them"
+kind = "people"
+
+[[settings]]
+id = "who"
+name = "Who can talk to them"
+kind = "choice"
+choices = [{ id = "anyone", name = "Anyone" }, { id = "you", name = "Only you" }, { id = "list", name = "Allow list" }]
+in = "people"
+
+[[settings]]
+id = "roles"
+name = "Roles"
 kind = "pick"
+in = "people"
+
+[[settings]]
+id = "channels"
+name = "Where they listen"
+kind = "channels"
+
+[[settings]]
+id = "servers"
+name = "Servers"
+about = "Nothing from other servers reaches them, and their Discord tools can't read or post there."
+kind = "pick"
+in = "channels"
+
+[[settings]]
+id = "only"
+name = "Channels"
+about = "Nothing from other channels reaches them, and their Discord tools can't read or post there."
+kind = "pick"
+in = "channels"
+
+[[settings]]
+id = "dms"
+name = "DMs"
+kind = "choice"
+choices = [
+    { id = "yes", name = "On" },
+    { id = "list", name = "Allow list" },
+    { id = "you", name = "Only you" },
+    { id = "no", name = "Off" },
+]
+in = "channels"
 
 [[settings]]
 id = "bots"
@@ -34,6 +85,16 @@ name = "Other bots"
 kind = "choice"
 choices = [
     { id = "no", name = "Not heard" },
-    { id = "mention", name = "Heard in mentions and DMs" },
+    { id = "mention", name = "Only mentions and DMs" },
     { id = "yes", name = "Heard like anyone" },
 ]
+more = true
+
+[[settings]]
+id = "bot_limit"
+name = "Most bot messages in a row"
+about = "So two bots can't answer each other for ever. After that, they don't hear bots there until a person speaks, or for an hour."
+kind = "choice"
+choices = [{ id = "20", name = "20" }, { id = "50", name = "50" }, { id = "100", name = "100" }, { id = "none", name = "No limit" }]
+more = true
+needs = "bots"

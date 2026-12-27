@@ -1,10 +1,11 @@
 //! What an agent is told at the start of a chat.
 
 use crate::access::{Access, Ask, Reach};
-use crate::config::You;
+use crate::config::{Config, Words};
 use crate::heartbeat::Heartbeat;
 use crate::missed::Missed;
 use crate::profile::{Own, Profile, Settings};
+use chameleon_engine::Web;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -56,6 +57,8 @@ pub struct Tool {
     pub about: String,
     /// None if it can't be turned off here.
     pub on: Option<bool>,
+    /// Set if it's one of the engine's.
+    pub web: Option<Web>,
 }
 
 impl Part {
@@ -78,15 +81,16 @@ impl Part {
 pub type Changes = BTreeMap<String, String>;
 
 /// All of it, as the engine gets it. `told` is what their add-ons say, by name.
-pub fn write(profile: &Profile, you: &You, told: &[(String, String)]) -> io::Result<String> {
-    let parts = parts(profile, &profile.soul()?, &profile.prompt_changes()?, you, told)?;
+pub fn write(profile: &Profile, config: &Config, told: &[(String, String)]) -> io::Result<String> {
+    let parts = parts(profile, &profile.soul()?, &profile.prompt_changes()?, config, told)?;
     let texts: Vec<_> = parts.iter().map(|p| p.text.trim()).filter(|t| !t.is_empty()).collect();
     Ok(format!("{}\n", texts.join("\n\n")))
 }
 
 /// The part about what wakes them, or nothing.
-pub fn wakes(profile: &Profile) -> io::Result<String> {
-    let parts = parts(profile, "", &profile.prompt_changes()?, &You::default(), &[])?;
+pub fn wakes(profile: &Profile, words: &Words) -> io::Result<String> {
+    let config = Config { words: words.clone(), ..Config::default() };
+    let parts = parts(profile, "", &profile.prompt_changes()?, &config, &[])?;
     Ok(parts.into_iter().find(|part| part.id == "events").map(|part| part.text).unwrap_or_default())
 }
 
@@ -95,9 +99,10 @@ pub fn parts(
     profile: &Profile,
     soul: &str,
     changes: &Changes,
-    you: &You,
+    config: &Config,
     told: &[(String, String)],
 ) -> io::Result<Vec<Part>> {
+    let (you, words) = (&config.you, &config.words);
     let settings = &profile.settings.clone().in_effect();
     // The ones that are on, such as "`keep` and `open_keepsake`".
     let named = |tools: &[&str]| {
@@ -126,12 +131,13 @@ pub fn parts(
     if !soul.trim().is_empty() {
         parts.push(Part::new("soul", "Personality", soul.trim(), By::User));
     }
+    let whose = words.tell("The user's");
     let about_you = match (&you.name, &you.pronouns) {
-        (Some(name), None) => format!("The user's name is {name}."),
+        (Some(name), None) => format!("{whose} name is {name}."),
         (Some(name), Some(pronouns)) => {
-            format!("The user's name is {name}. Their pronouns are {pronouns}.")
+            format!("{whose} name is {name}. Their pronouns are {pronouns}.")
         }
-        (None, Some(pronouns)) => format!("The user's pronouns are {pronouns}."),
+        (None, Some(pronouns)) => format!("{whose} pronouns are {pronouns}."),
         (None, None) => String::new(),
     };
     if !about_you.is_empty() {
@@ -156,7 +162,7 @@ pub fn parts(
         ours("heartbeat", "Heartbeat", heartbeat(beat));
     }
     if profile.hears_things() {
-        ours("events", "Things that happen", events(settings));
+        ours("events", "Things that happen", events(settings, words));
     }
     let skills = profile.skills()?;
     if !skills.is_empty() && settings.can_use("read_skill") {
@@ -203,19 +209,19 @@ pub fn parts(
                  look, with {look}.\n"
             ));
         }
-        text.push_str(if profile.is_reviewed() {
+        text.push_str(&words.tell(if profile.is_reviewed() {
             "After a chat goes quiet, a copy of you reads it over and saves what you missed. \
              You're shown what it changed."
         } else if !add && !revise {
             "Only the user changes it."
         } else {
             "Your memory is up to you: nobody else saves things for you."
-        });
-        text.push_str(" If the user edits it, you're told what changed.");
+        }));
+        text.push_str(&words.tell(" If the user edits it, you're told what changed."));
         ours("memory", "Memory", text);
     }
     if settings.engine.kind() == "claude" {
-        ours("email", "Keep your email private", EMAIL.into());
+        ours("email", "Keep your email private", words.tell(EMAIL));
     }
     if let Some(memory) = &memory {
         let contents = memory.read(None)?;
@@ -282,16 +288,16 @@ fn heartbeat(heartbeat: &Heartbeat) -> String {
     text
 }
 
-fn events(settings: &Settings) -> String {
+fn events(settings: &Settings, words: &Words) -> String {
     let mut text = "# Things that happen\n".to_owned();
     if settings.wake.is_empty() {
         text.push_str("Nothing that happens wakes you yet.\n");
     } else {
-        text.push_str(
+        text.push_str(&words.tell(
             "A message that starts with [Woken by ...] is something that happened. The user \
              didn't write it. If there's nothing to say, just reply [silent] and nothing is sent. \
              You're woken for:\n",
-        );
+        ));
         for rule in &settings.wake {
             text.push_str(&format!("- {}\n", rule.say()));
         }
@@ -307,9 +313,9 @@ fn events(settings: &Settings) -> String {
         Missed::Drop => "Anything else that comes in is dropped, and you won't see it.\n",
     });
     if settings.can_use("suggest_wake_rule") {
-        text.push_str(
+        text.push_str(&words.tell(
             "If you'd like another rule or a different one, `suggest_wake_rule` asks the user.",
-        );
+        ));
     }
     text
 }
@@ -326,13 +332,21 @@ pub fn review(profile: &Profile) -> io::Result<String> {
 
 fn computer(access: &Access) -> String {
     let mut text = String::new();
+    if let Some(own) = &access.own {
+        text.push_str(&format!(
+            "{} is your own folder. Make and keep whatever you like there: art, projects, \
+             writing. Relative paths and commands start in it, and they aren't asked about \
+             files you change there.\n",
+            own.display()
+        ));
+    }
     if access.reach == Reach::Everything {
         text.push_str("You can use any file they can.\n");
     }
     if !access.folders.is_empty() {
         text.push_str(match access.reach {
             Reach::Everything => "These folders matter most:\n",
-            _ => "You can use the files in these folders:\n",
+            _ => "You can use the files in these folders of theirs:\n",
         });
         for folder in &access.folders {
             text.push_str(&format!("- {}\n", folder.display()));
@@ -347,8 +361,8 @@ fn computer(access: &Access) -> String {
                      folder there, {HOME}, is yours and stays.",
                     access.image()
                 ));
-                if !access.folders.is_empty() {
-                    text.push_str(" The folders above are the user's real ones, inside it too.");
+                if access.all().next().is_some() {
+                    text.push_str(" The folders above are the real ones, inside it too.");
                     if cfg!(windows) {
                         text.push_str(" There, `C:\\a` is `/c/a`.");
                     }
@@ -361,7 +375,7 @@ fn computer(access: &Access) -> String {
             Reach::Trust => text.push_str(&format!(
                 "`run_command` runs {shell} on their computer. A command could go outside {}, and \
                  nothing but you stops it. Please don't, unless they ask you to.\n",
-                if access.folders.is_empty() { "your own things" } else { "those folders" }
+                if access.folders.is_empty() { "your own folder" } else { "those folders" }
             )),
         }
     }
@@ -390,7 +404,7 @@ mod tests {
         let moth = Home::at(folder.path()).create(agent("Moth")).unwrap();
         let part = |id: &str, changed: Option<&str>| {
             let changes = changed.map(|words| (id.to_owned(), words.to_owned()));
-            let all = parts(&moth, "", &changes.into_iter().collect(), &You::default(), &[]);
+            let all = parts(&moth, "", &changes.into_iter().collect(), &Config::default(), &[]);
             all.unwrap().into_iter().find(|part| part.id == id).unwrap()
         };
         for id in ["memory", "date"] {
@@ -413,10 +427,10 @@ mod tests {
         let tools = "keep open_keepsake list_keepsakes remember search_archive read_archive \
                      revise_memory search_records read_record";
         for tool in tools.split_whitespace() {
-            assert!(write(&moth, &You::default(), &[]).unwrap().contains(&format!("`{tool}`")));
+            assert!(write(&moth, &Config::default(), &[]).unwrap().contains(&format!("`{tool}`")));
             off.push(tool.to_owned());
             moth.settings.tools_off = off.clone();
-            let told = write(&moth, &You::default(), &[]).unwrap();
+            let told = write(&moth, &Config::default(), &[]).unwrap();
             assert!(!told.contains(&format!("`{tool}`")), "{told}");
         }
     }

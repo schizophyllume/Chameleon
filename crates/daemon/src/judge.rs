@@ -5,7 +5,7 @@ use crate::agent::{Agent, Command, find_pi};
 use chameleon_core::access::{Access, Reach};
 use chameleon_core::files::invalid;
 use chameleon_core::profile::{EngineSettings, Profile};
-use chameleon_engine::{Event, Message, Session, Usage};
+use chameleon_engine::{Event, Message, Usage};
 use std::io;
 use std::time::Duration;
 
@@ -50,6 +50,8 @@ async fn judge(agent: &Agent, profile: &Profile, action: &str) -> io::Result<Str
     // On its own thread, because the system keyring blocks.
     let prepare = move || {
         let (engine, mut judge) = profile.engine_for(&home, "judge", words, None)?;
+        // It's one small question, and the user may be waiting.
+        judge.effort = None;
         if matches!(profile.settings.engine, EngineSettings::Claude { .. }) {
             judge.model = Some("haiku".into());
         }
@@ -59,7 +61,7 @@ async fn judge(agent: &Agent, profile: &Profile, action: &str) -> io::Result<Str
     };
     let (launch, protocol) =
         tokio::task::spawn_blocking(prepare).await.map_err(io::Error::other)??;
-    let mut session = Session::start(launch, protocol).await?;
+    let mut session = crate::start_engine(launch, protocol).await?;
     let mut usage = Usage::default();
     let mut said = String::new();
     // So the action can't close the tag and carry on as if it were someone else.
@@ -86,6 +88,9 @@ fn place(access: &Access) -> String {
         true => String::new(),
         false => format!(" The person gave the agent these folders:\n{}", folders.join("\n")),
     };
+    let own = access.own.as_ref().map_or(String::new(), |own| {
+        format!(" {} is the agent's own, to do what it likes in.", own.display())
+    });
     let shell = match access.reach {
         Reach::Container => {
             "Commands run in a container of the agent's own, where installing and deleting are fine \
@@ -93,7 +98,7 @@ fn place(access: &Access) -> String {
         }
         _ => "Commands run on the person's own computer.",
     };
-    format!("{shell}{folders}")
+    format!("{shell}{own}{folders}")
 }
 
 #[cfg(test)]

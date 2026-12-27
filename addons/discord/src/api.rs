@@ -45,6 +45,22 @@ impl Api {
         self.ask("POST", path, "application/json", body.to_string().as_bytes())
     }
 
+    pub fn delete(&self, path: &str) -> io::Result<Value> {
+        self.ask("DELETE", path, "", &[])
+    }
+
+    /// Changes what a message says.
+    pub fn edit(&self, path: &str, text: &str) -> io::Result<Value> {
+        if text.chars().count() > LONGEST {
+            return Err(invalid(format!("Discord only takes {LONGEST} characters in one message")));
+        }
+        self.patch(path, &said(text))
+    }
+
+    pub fn patch(&self, path: &str, body: &Value) -> io::Result<Value> {
+        self.ask("PATCH", path, "application/json", body.to_string().as_bytes())
+    }
+
     /// Sends a message, in as many pieces as it takes. Returns the first one's ID.
     pub fn send(
         &self,
@@ -59,9 +75,7 @@ impl Api {
         let pieces = pieces(text);
         let count = pieces.len();
         for (at, piece) in pieces.into_iter().enumerate() {
-            // Never everyone at once, whatever the text says.
-            let mut message = json!({"content": piece,
-                "allowed_mentions": {"parse": ["users"], "replied_user": true}});
+            let mut message = said(piece);
             if let Some(reply_to) = reply_to.filter(|_| at == 0) {
                 message["message_reference"] = json!({"message_id": id(reply_to)?});
             }
@@ -120,6 +134,11 @@ impl Api {
         response.body_mut().as_reader().take(most).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+/// Never mentions everyone at once, whatever the text says.
+fn said(text: &str) -> Value {
+    json!({"content": text, "allowed_mentions": {"parse": ["users"], "replied_user": true}})
 }
 
 /// Discord's IDs are only digits, so nothing else can get into a path.

@@ -9,6 +9,7 @@ const log = document.getElementById("log");
 const window_id = crypto.randomUUID().slice(0, 8);
 let sent = 0;
 
+/** An icon, what it says, and how that starts if it's known what it's used on. */
 const TOOLS = {
   remember: ["memory", "Remembering something"],
   revise_memory: ["memory", "Tidying their memory"],
@@ -16,17 +17,35 @@ const TOOLS = {
   read_archive: ["archive", "Reading their archive"],
   search_records: ["search", "Looking back through past chats"],
   read_record: ["search", "Reading a past chat"],
-  keep: ["keepsake", "Keeping something"],
+  keep: ["keepsake", "Keeping something", "Keeping"],
+  bring_in_keepsake: ["keepsake", "Bringing in a keepsake", "Bringing in"],
+  bring_in_notes: ["memory", "Bringing in notes", "Bringing in"],
+  bring_in_chats: ["chat", "Bringing in old chats"],
+  look_through_chats: ["search", "Looking through old chats"],
+  look_in_another_folder: ["folder", "Asking for another folder"],
+  see_their_setup: ["settings", "Checking what they have"],
+  bring_in_files: ["folder", "Bringing in files", "Bringing in"],
+  bring_in_skill: ["file", "Bringing in a skill", "Bringing in"],
+  bring_in_keys: ["key", "Bringing in keys"],
   list_keepsakes: ["keepsake", "Looking at their keepsakes"],
   open_keepsake: ["keepsake", "Looking at a keepsake"],
-  list_folder: ["folder", "Looking in a folder"],
-  read_file: ["file", "Reading a file"],
-  write_file: ["file", "Writing a file"],
-  edit_file: ["file", "Changing a file"],
-  run_command: ["command", "Running a command"],
+  list_folder: ["folder", "Looking in a folder", "Looking in"],
+  read_file: ["file", "Reading a file", "Reading"],
+  write_file: ["file", "Writing a file", "Writing"],
+  edit_file: ["file", "Changing a file", "Changing"],
+  run_command: ["command", "Running a command", "Running"],
+  list_projects: ["code", "Looking at your projects"],
+  start_session: ["code", "Starting a session"],
+  message_session: ["code", "Messaging a session"],
+  read_session: ["code", "Reading a session"],
+  stop_session: ["code", "Stopping a session"],
   read_skill: ["file", "Reading a skill"],
+  WebSearch: ["search", "Searching the web", "Searching the web for"],
+  WebFetch: ["cloud", "Opening a page", "Opening"],
   try_addon: ["addon", "Trying the add-on"],
   turn_on_addon: ["addon", "Turning on the add-on"],
+  get_helper: ["helper", "Getting another helper"],
+  report_back: ["helper", "Telling the helper who asked"],
   set_next_heartbeat: ["heartbeat", "Choosing their next heartbeat"],
   edit_personality: ["words", "Changing their personality"],
   choose_name: ["person", "Choosing their name"],
@@ -49,8 +68,22 @@ const WORK = {
 };
 /** How many steps in a row are shown before the rest fold away. */
 const STEPS = 4;
+/** How many files are named on one line. */
+const SHOWN = 3;
 
+/** The end of a long path, which is the part that says something. */
+const shorter = (path) => (path.length > 45 ? `…/${path.split(/[\\/]/).filter(Boolean).slice(-2).join("/")}` : path);
 export const fileName = (path) => path.split(/[\\/]/).at(-1);
+
+/** Pictures that were pasted into this window, by path. */
+export const pasted = new Map();
+/** A file as it's shown where it's given: the picture itself if it was pasted. */
+export function given(tag, file, ...more) {
+  if (!pasted.has(file)) return make(tag, "given", icon("file"), fileName(file), ...more);
+  const picture = make("img");
+  Object.assign(picture, { src: pasted.get(file), alt: "A picture you pasted" });
+  return make(tag, "given picture", picture, ...more);
+}
 
 export class Chat {
   /** `changed` is called when the window should be drawn again, `problem` with what went wrong. */
@@ -60,6 +93,8 @@ export class Chat {
     this.name = agent.name;
     this.pronouns = agent.pronouns;
     this.transcripts = agent.transcripts;
+    /** Whether the next message still belongs to this chat after Chameleon has stopped. */
+    this.carriesOn = Boolean(this.who?.session) || (agent.transcripts && agent.kind !== "antigravity");
     this.changed = changed;
     this.problem = problem;
     this.log = make("div", "said");
@@ -142,8 +177,8 @@ export class Chat {
 
   /** Something the user said. */
   said(text, files = []) {
-    const given = files.map((file) => make("span", "given", icon("file"), fileName(file)));
-    this.add(make("div", "message mine", ...(given.length ? [make("div", "", ...given)] : []), ...(text ? markdown(text) : [])));
+    const with_it = files.map((file) => given("span", file));
+    this.add(make("div", "message mine", ...(with_it.length ? [make("div", "", ...with_it)] : []), ...(text ? markdown(text) : [])));
   }
 
   /** More of what they're saying. */
@@ -189,18 +224,30 @@ export class Chat {
   }
 
   /** Tools used one after another share a line. */
-  tool(name) {
-    const [picture, words] = tool(name);
-    const label = refer(words, this.pronouns);
+  tool(name, on) {
+    const [picture, words, start] = tool(name);
+    // It says it's being used first, and what on once that's known.
+    if (on && !start) return;
     if (!this.activity) {
       this.add(make("div", "note activity"));
       this.activity = { element: this.log.lastElementChild, used: new Map() };
       this.reply = null;
     }
     const { element, used } = this.activity;
-    used.set(label, { picture, times: (used.get(label)?.times ?? 0) + 1 });
-    element.replaceChildren(...[...used].map(([label, { picture, times }]) =>
-      make("span", "", icon(picture), times > 1 ? `${label} ×${times}` : label)));
+    if (!used.has(words)) used.set(words, { picture, start, times: 0, on: new Set() });
+    const now = used.get(words);
+    if (on) now.on.add(on);
+    else now.times++;
+    element.replaceChildren(...[...used].map(([words, { picture, start, times, on }]) => {
+      const all = [...on];
+      const label = refer(words, this.pronouns);
+      if (!all.length) return make("span", "", icon(picture), times > 1 ? `${label} ×${times}` : label);
+      // Files by name, folders, pages and what's typed whole.
+      const names = all.slice(-SHOWN).map((one) => (start === "Looking in" ? shorter(one) : ["Running", "Opening", "Searching the web for"].includes(start) ? one : fileName(one)));
+      const line = make("span", "", icon(picture), make("span", "", `${start} ${names.join(", ")}${all.length > SHOWN ? ` and ${all.length - SHOWN} more` : ""}`));
+      line.title = all.join("\n");
+      return line;
+    }));
   }
 
   show(update) {
@@ -224,7 +271,7 @@ export class Chat {
         break;
       case "tool":
         if (this.who.session) this.step(update.name, update.on);
-        else this.tool(update.name);
+        else this.tool(update.name, update.on);
         break;
       case "note":
         this.note(update.text);
@@ -246,8 +293,12 @@ export class Chat {
       case "ended":
         this.connected = this.replying = false;
         this.reply = this.activity = null;
-        // A session carries on with the next message.
-        if (!this.who.session) this.note("This chat has ended", "sleep");
+        if (!this.carriesOn) this.note("This chat has ended", "sleep");
+        break;
+      case "picked_up":
+        this.log.replaceChildren();
+        this.reply = this.activity = this.usage = null;
+        this.remember();
         break;
       case "error":
         this.connected = this.replying = false;
@@ -258,7 +309,7 @@ export class Chat {
     }
   }
 
-  /** Shows a chat that was already going when this window opened. */
+  /** Shows a chat that had already begun. */
   async remember() {
     if (!this.transcripts) {
       this.note(refer("You're back in the same chat. They don't keep a record, so what was said isn't shown.", this.pronouns));
@@ -288,13 +339,16 @@ export class Chat {
     }
   }
 
-  ask({ ask, what, why }) {
+  ask({ ask, what, why, all }) {
     if (this.asks.has(ask)) return;
-    const answer = (allow) => async () => {
+    const answer = (allow, all = false) => async () => {
       for (const each of buttons) each.disabled = true;
-      if (!(await this.do({ do: "answer", ask, allow }))) for (const each of buttons) each.disabled = false;
+      if (!(await this.do({ do: "answer", ask, allow, all }))) for (const each of buttons) each.disabled = false;
     };
-    const buttons = [button("main yes", answer(true), icon("check"), "Yes"), button("no", answer(false), icon("close"), "No")];
+    const buttons = [button("main yes", answer(true), icon("check"), "Yes"),
+      ...(all ? [button("quiet-button", answer(true, true), icon("checks"), `Yes to all ${all}`)] : []),
+      button("no", answer(false), icon("close"), "No")];
+    if (all) buttons[1].title = this.who.session || all.endsWith(" in this session") ? "Until Chameleon restarts" : "Until you start a new chat";
     const [first, ...rest] = what.trimEnd().split("\n");
     const more = rest.join("\n").trim();
     const card = make("div", "ask", make("p", "", `${this.name} wants to ${first}`));
@@ -328,6 +382,14 @@ export class Chat {
     this.usage = null;
     if (this.log.childElementCount && !this.log.lastElementChild.matches(".new-chat")) this.add(make("div", "new-chat", "New chat"));
     this.toEnd();
+  }
+
+  /** What the user said yes to all of, and a way to take that back. */
+  allowed(all) {
+    const made = button("row", async () => (await this.do({ do: "ask_again" })) && this.changed(), icon("checks"),
+      make("span", "", make("small", "", "Yes to all, in this chat"), make("b", "", all.join(", "))), icon("close"));
+    made.title = "Ask me each time again";
+    return made;
   }
 
   async do(request) {
