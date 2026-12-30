@@ -196,8 +196,9 @@ mod tests {
 
     #[tokio::test]
     async fn shows_output_and_failure() {
-        let here = Path::new("/tmp");
-        assert_eq!(run("pwd", here, pending()).await.unwrap(), "/tmp\n");
+        // On a Mac it's a link to somewhere else.
+        let here = &Path::new("/tmp").canonicalize().unwrap();
+        assert_eq!(run("pwd", here, pending()).await.unwrap(), format!("{}\n", here.display()));
         let failed = run("echo no >&2; exit 3", here, pending()).await.unwrap();
         assert_eq!(failed, "no\n(exit status: 3)");
         let long = run("yes | head -c 200000", here, pending()).await.unwrap();

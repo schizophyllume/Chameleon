@@ -15,7 +15,9 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --workspace --locked --no-fail-fast
       - run: ./mac/install.sh --no-open
+        if: ${{ !cancelled() }}
       - name: Start it at login, stop it, take that off again
+        if: ${{ !cancelled() }}
         run: |
           set -x
           c="$HOME/Applications/Chameleon.app/Contents/MacOS/chameleon"

@@ -489,8 +489,14 @@ mod tests {
     async fn finds_a_program_that_a_command_hands_over_to() {
         let folder = tempfile::tempdir().unwrap();
         let game = folder.path().join("chameleon-game");
-        fs::copy("/usr/bin/sleep", &game).unwrap();
-        let start = format!("setsid -f {} 63", game.display());
+        let start = if cfg!(target_os = "macos") {
+            // Macs don't let copies of their own programs run, and have no setsid.
+            std::os::unix::fs::symlink("/bin/sleep", &game).unwrap();
+            format!("set -m; {} 63 &", game.display())
+        } else {
+            fs::copy("/usr/bin/sleep", &game).unwrap();
+            format!("setsid -f {} 63", game.display())
+        };
         let program = Program { process: Some("Chameleon-Game".into()), ..command("Game", &start) };
         let (_folder, programs) = with(program);
         programs.switch("Game", true).await.unwrap();
