@@ -7,6 +7,14 @@ say() { printf '\n%s\n' "$1"; }
 stop() { printf '\n%s\n' "$1" >&2; exit 1; }
 
 [ "$(uname -s)" = Darwin ] || stop "This is only for Macs."
+# To a Mac, ~/Chameleon and ~/chameleon are usually one folder, and the second is where agents live.
+if [ "${CHAMELEON_HOME:-$HOME/chameleon}" -ef . ]; then
+    if [ -e profiles ] || [ -e config.toml ]; then
+        stop "This code is in the folder where your agents live, so don't rename or delete it. How to take only the code out: \"If the code and your agents share a folder\" in docs/mac.md"
+    fi
+    stop "Your agents would live in this same folder, mixed up with the code. Give it another name first, then try again:
+cd ~ && mv '$PWD' ~/chameleon-source && ~/chameleon-source/mac/install.sh"
+fi
 xcode-select -p >/dev/null 2>&1 || stop "Apple's build tools are missing. Run this, wait for it to finish, then try again: xcode-select --install"
 export PATH="$PATH:$HOME/.cargo/bin"
 command -v cargo >/dev/null || stop "Rust is missing. Get it from https://rustup.rs, then try again."

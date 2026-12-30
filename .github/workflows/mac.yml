@@ -14,6 +14,25 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --workspace --locked --no-fail-fast
+      - name: Keep the code and the agents apart
+        if: ${{ !cancelled() }}
+        run: |
+          set -x
+          git clone -q . "$HOME/Chameleon"
+          cd "$HOME/Chameleon"
+          ! ./mac/install.sh --no-open 2> "$RUNNER_TEMP/said"
+          grep "chameleon-source" "$RUNNER_TEMP/said"
+          # With an agent already in there.
+          mkdir -p "$HOME/chameleon/profiles/moth" "$HOME/chameleon/addons/bell"
+          touch "$HOME/chameleon/profiles/moth/profile.toml" "$HOME/chameleon/addons/bell/addon.toml"
+          ! ./mac/install.sh --no-open 2> "$RUNNER_TEMP/said"
+          grep "docs/mac.md" "$RUNNER_TEMP/said"
+          # What docs/mac.md says to do then.
+          git rm -rfq .
+          rm -rf .git .gitignore target
+          test "$(find . -type f | sort | xargs)" = "./addons/bell/addon.toml ./profiles/moth/profile.toml"
+          test "$(ls addons)" = bell
+          cd && rm -rf "$HOME/Chameleon"
       - run: ./mac/install.sh --no-open
         if: ${{ !cancelled() }}
       - name: Start it at login, stop it, take that off again
