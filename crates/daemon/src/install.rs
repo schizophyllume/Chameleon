@@ -92,7 +92,7 @@ pub async fn need(home: &Home, part: Part) -> io::Result<Option<Need>> {
         Part::Container => match container::runtime() {
             None => match package_manager() {
                 Some((manager, _)) => install(manager, "your system. It asks for your password"),
-                None => Err(invalid("install Podman or Docker, then come back")),
+                None => Err(invalid(NO_CONTAINERS)),
             },
             Some(program) if !container::has_image(program, &Access::default()).await => {
                 install("docker.io (Debian)", program)
@@ -128,8 +128,7 @@ pub async fn install(home: &Home, part: Part, tell: Tell) -> io::Result<()> {
         }
         Part::Container => {
             if container::runtime().is_none() {
-                let (manager, args) = package_manager()
-                    .ok_or_else(|| invalid("install Podman or Docker, then come back"))?;
+                let (manager, args) = package_manager().ok_or_else(|| invalid(NO_CONTAINERS))?;
                 let mut command = Command::new("pkexec");
                 command.arg(manager).args(args).arg("podman");
                 run(command, &tell).await?;
@@ -180,13 +179,21 @@ fn released(part: Part) -> Option<(&'static str, String)> {
         Part::Codex => ("codex", npm("@openai/codex")),
         Part::Antigravity => {
             // From Google's own install script.
-            let system = if cfg!(windows) { "windows" } else { std::env::consts::OS };
+            let system = system();
             let kind = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
             let base = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
             ("agy", format!("{base}/manifests/{system}_{kind}.json"))
         }
         Part::Pi | Part::Container => return None,
     })
+}
+
+/// What the engines' makers call this system.
+fn system() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
 }
 
 /// Whether the engine's makers have a newer one.
@@ -221,6 +228,12 @@ fn version(text: &str) -> Option<[u64; 3]> {
         numbers?.try_into().ok()
     })
 }
+
+const NO_CONTAINERS: &str = if cfg!(target_os = "macos") {
+    "install Docker or Podman, open it once, then come back"
+} else {
+    "install Podman or Docker, then come back"
+};
 
 fn installed(name: &str) -> bool {
     chameleon_engine::is_installed(name)
@@ -341,7 +354,7 @@ fn get_json(address: &str) -> io::Result<Value> {
 
 /// pi's own build, which needs nothing else installed.
 fn pi(home: &Home, tell: &Tell) -> io::Result<()> {
-    let system = if cfg!(windows) { "windows" } else { std::env::consts::OS };
+    let system = system();
     let kind = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
     let ending = if cfg!(windows) { "zip" } else { "tar.gz" };
     let name = format!("pi-{system}-{kind}.{ending}");

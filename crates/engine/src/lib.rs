@@ -299,6 +299,10 @@ pub fn path() -> OsString {
     let mut folders: Vec<_> = std::env::split_paths(&own).collect();
     folders.extend(TERMINAL.get().into_iter().flat_map(std::env::split_paths));
     folders.extend(std::env::home_dir().map(|home| home.join(".local/bin")));
+    if cfg!(target_os = "macos") {
+        // Homebrew, and apps like Docker.
+        folders.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         folders.extend([local.join("agy/bin"), local.join("Programs/OpenAI/Codex/bin")]);
     }

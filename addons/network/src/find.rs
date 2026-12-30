@@ -255,18 +255,34 @@ fn neighbours(own: Ipv4Addr, bits: u8) -> impl Iterator<Item = Ipv4Addr> {
 
 /// The network cards this computer has met lately.
 fn cards() -> BTreeMap<IpAddr, String> {
-    let known = match cfg!(windows) {
-        true => Command::new("arp").arg("-a").output().map(|o| o.stdout).unwrap_or_default(),
-        false => std::fs::read("/proc/net/arp").unwrap_or_default(),
+    let arp = |how| Command::new("arp").arg(how).output().map(|o| o.stdout).unwrap_or_default();
+    let known = match std::env::consts::OS {
+        "windows" => arp("-a"),
+        // Without the n, it asks for everyone's name first, which can take minutes.
+        "macos" => arp("-an"),
+        _ => std::fs::read("/proc/net/arp").unwrap_or_default(),
     };
     read_cards(&String::from_utf8_lossy(&known))
+}
+
+/// A network card's address. A Mac leaves out zeros: `a:4e` is `0a:4e`.
+fn card(word: &str) -> Option<String> {
+    let parts: Vec<_> = word.split([':', '-']).collect();
+    let real =
+        |part: &&str| (1..=2).contains(&part.len()) && part.chars().all(|c| c.is_ascii_hexdigit());
+    (parts.len() == 6 && parts.iter().all(real)).then(|| {
+        let parts = parts.iter().map(|part| format!("{part:0>2}").to_lowercase());
+        parts.collect::<Vec<_>>().join(":")
+    })
 }
 
 fn read_cards(known: &str) -> BTreeMap<IpAddr, String> {
     let read = |line: &str| {
         let mut words = line.split_whitespace();
-        let address: Ipv4Addr = words.next()?.parse().ok()?;
-        let card = words.find(|word| word.len() == 17)?.replace('-', ":").to_lowercase();
+        // A Mac starts with a name, or `?`, and has brackets around the address.
+        let address: Ipv4Addr =
+            words.by_ref().take(2).find_map(|word| word.trim_matches(['(', ')']).parse().ok())?;
+        let card = words.find_map(card)?;
         let real = address.is_private()
             && !["00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"].contains(&card.as_str());
         real.then_some((address.into(), card))
@@ -306,16 +322,22 @@ mod tests {
     }
 
     #[test]
-    fn reads_cards_from_linux_and_windows() {
+    fn reads_cards_from_every_system() {
         let linux = "IP address  HW type  Flags  HW address  Mask  Device\n\
                      192.168.1.7  0x1  0x2  aa:bb:cc:dd:ee:ff  *  eth0\n\
                      192.168.1.8  0x1  0x0  00:00:00:00:00:00  *  eth0";
         let windows = "Interface: 192.168.1.2 --- 0x5\n  192.168.1.7   AA-BB-CC-DD-EE-FF   dynamic\n\
                        192.168.1.255   ff-ff-ff-ff-ff-ff   static\n  224.0.0.22  01-00-5e-00-00-16  static";
-        for text in [linux, windows] {
+        let mac = "? (192.168.1.7) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]\n\
+                   ? (192.168.1.8) at (incomplete) on en0 ifscope [ethernet]\n\
+                   ? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]\n\
+                   ? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]";
+        for text in [linux, windows, mac] {
             let found = read_cards(text);
             assert_eq!(found.len(), 1, "{found:?}");
             assert_eq!(found[&"192.168.1.7".parse::<IpAddr>().unwrap()], "aa:bb:cc:dd:ee:ff");
         }
+        assert_eq!(card("a:4e:0:12:3:ff").as_deref(), Some("0a:4e:00:12:03:ff"));
+        assert_eq!(card("(incomplete)"), None);
     }
 }

@@ -1,4 +1,4 @@
-//! How clients reach the daemon: a Unix socket on Linux, a named pipe on Windows.
+//! How clients reach the daemon: a Unix socket on Linux and Mac, a named pipe on Windows.
 //! Both only work for the user who started it.
 
 use crate::wire::{Open, Status};

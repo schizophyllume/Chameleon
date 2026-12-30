@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>Chameleon</string>
+	<key>CFBundleDisplayName</key><string>Chameleon</string>
+	<key>CFBundleIdentifier</key><string>io.github.schizophyllume.chameleon</string>
+	<key>CFBundleExecutable</key><string>chameleon-app</string>
+	<key>CFBundleIconFile</key><string>icon.icns</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleShortVersionString</key><string>VERSION</string>
+	<key>CFBundleVersion</key><string>VERSION</string>
+	<key>LSMinimumSystemVersion</key><string>11.0</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSLocalNetworkUsageDescription</key><string>So your agents can find and use devices on your network, if you turn that add-on on.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>So your agents can use folders you gave them.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>So your agents can use folders you gave them.</string>
+	<key>NSDownloadsFolderUsageDescription</key><string>So your agents can use folders you gave them.</string>
+</dict>
+</plist>

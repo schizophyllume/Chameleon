@@ -11,7 +11,7 @@ Status: build steps 1 to 3 work, and most of 4 and 5; see the [README](README.md
 4. Every agent has their own tidy profile folder, made by a friendly setup.
 5. If an add-on doesn't exist, your agent can help you make it.
 6. The repo stays organized.
-7. Runs on Linux and Windows.
+7. Runs on Linux, Mac and Windows.
 8. No silent failures. Every error is visible somewhere a person will look.
 
 ## Core or add-on?
@@ -111,12 +111,13 @@ quiet = { from = "23:00", to = "08:00", except = ["friend@example.com"] }
 - Chameleon passes on who sent an event and what it says. How the agent treats messages from other people is up to the user, in their own standing instructions (`SOUL.md` or the wake message). Chameleon adds no rules of its own.
 - A source that stops working is started again, and the GUI says why it stopped.
 
-## Linux and Windows
-Both are supported from the first release. Automatic builds that test both are *planned*; until then only Linux has been tried.
-- **Secrets:** Secret Service on Linux, Credential Manager on Windows.
-- **Shell tool:** bash on Linux. PowerShell on Windows for now.
+## Linux, Mac and Windows
+Automatic builds that test all three are *planned* (`.github/workflows/mac.yml` is the first); until then only Linux has been tried.
+- **Secrets:** Secret Service on Linux, Keychain on a Mac, Credential Manager on Windows.
+- **Shell tool:** bash on Linux and Mac. PowerShell on Windows for now.
 - **Background daemon:** always runs as the user, because it needs their keyring and logins.
   - Linux: systemd, OpenRC, dinit or runit (with turnstile). Anything else uses the desktop's autostart, which doesn't restart it after a crash. Only systemd has been tried on a real system.
+  - Mac: launchd, as an agent of the user's. It restarts Chameleon after a crash, but not after it was asked to stop.
   - Windows: a startup entry, not a Windows service, which couldn't reach the user's logins.
 - **Paths:** always built in code from the user's home folder, never hardcoded.
 

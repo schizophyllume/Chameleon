@@ -2,7 +2,7 @@
 
 A lightweight, modular home for people operating agentic AIs. Bare-bones and easy to add to.
 
-Consider this the beta build, only Linux support has been tested so far 
+Consider this the beta build, only Linux support has been tested so far. [On a Mac](docs/mac.md) it builds, but nobody has used it there yet.
 
 ## Install
 You need [Rust](https://rustup.rs) and [Tauri's system packages](https://v2.tauri.app/start/prerequisites/)
@@ -13,6 +13,8 @@ cd Chameleon
 cargo build --workspace
 ./target/debug/chameleon-app
 ```
+
+On a Mac, run `./mac/install.sh` instead of the last two. [More about Macs](docs/mac.md)
 
 A wizard makes your first agent with you, and offers to install whatever else they need. Helpers can also bring an agent over from another app.
 

@@ -1,0 +1,35 @@
+# Builds and tests on a real Mac, because none of us have one.
+name: Mac
+on:
+  workflow_dispatch:
+  push:
+    branches: [mac]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --workspace --locked --no-fail-fast
+      - run: ./mac/install.sh --no-open
+      - name: Start it at login, stop it, take that off again
+        run: |
+          set -x
+          c="$HOME/Applications/Chameleon.app/Contents/MacOS/chameleon"
+          "$c" service install
+          sleep 3
+          "$c" service status
+          "$c" status
+          cat "$HOME/chameleon/start.sh" "$HOME/Library/LaunchAgents/"*chameleon.plist
+          "$c" stop
+          sleep 12
+          "$c" status
+          "$c" start
+          "$c" status
+          "$c" service remove
+          test ! -e "$HOME/Library/LaunchAgents/io.github.schizophyllume.chameleon.plist"
+      - if: always()
+        run: cat "$HOME/chameleon/run/daemon.log" || true

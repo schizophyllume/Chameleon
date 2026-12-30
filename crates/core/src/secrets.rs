@@ -1,4 +1,5 @@
-//! Keys, in the system keyring: Secret Service on Linux, Credential Manager on Windows.
+//! Keys, in the system keyring: Secret Service on Linux, Keychain on a Mac, Credential Manager on
+//! Windows.
 
 use std::io;
 
