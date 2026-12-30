@@ -490,7 +490,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let game = folder.path().join("chameleon-game");
         let start = if cfg!(target_os = "macos") {
-            // Macs don't let copies of their own programs run, and have no setsid.
+            // Macs can refuse to run copies of their own programs, and have no setsid.
             std::os::unix::fs::symlink("/bin/sleep", &game).unwrap();
             format!("set -m; {} 63 &", game.display())
         } else {

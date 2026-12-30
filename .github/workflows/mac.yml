@@ -33,5 +33,20 @@ jobs:
           "$c" status
           "$c" service remove
           test ! -e "$HOME/Library/LaunchAgents/io.github.schizophyllume.chameleon.plist"
+      - name: Keep a key in Keychain and delete it again
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p chameleon-core secrets -- --ignored
+      - name: Open the window and take a picture of it
+        if: ${{ !cancelled() }}
+        run: |
+          open "$HOME/Applications/Chameleon.app"
+          sleep 15
+          pgrep -fl chameleon
+          screencapture -x window.png
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: window
+          path: window.png
       - if: always()
         run: cat "$HOME/chameleon/run/daemon.log" || true
